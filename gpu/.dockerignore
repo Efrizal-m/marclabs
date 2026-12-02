@@ -1,0 +1,32 @@
+# Build context minimal: Dockerfile hanya menyalin requirements.txt, test_input.json,
+# dan 4 modul Python worker. Semua yang lain tidak perlu ikut dikirim ke Docker.
+.git
+.gitignore
+.dockerignore
+.env
+.env.*
+**/__pycache__
+**/*.py[cod]
+.venv/
+venv/
+.vscode/
+.idea/
+.pytest_cache/
+
+# Data & hasil lokal (rekaman suara pribadi jangan pernah masuk image)
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.ogg
+voices/
+examples/
+hasil/
+output/
+.local-volume/
+
+# File khusus sisi klien / dokumentasi / pengujian
+client_local.py
+tests/
+README.md
+lexicon.example.json

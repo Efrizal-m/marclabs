@@ -1,0 +1,11 @@
+[semangat] Pernah kepikiran enggak sih, kenapa harga sewa server GPU bisa beda jauh banget? [jeda 0.5s] Ada yang cuma Rp15.000 per jam, ada juga yang tembus ratusan ribu!
+
+[santai] Oke, santai dulu. Kita mulai dari yang paling sederhana: kartu grafisnya sendiri. [jeda 0.5s] GPU dengan VRAM 16GB jelas beda kelas dengan yang 80GB. Makin besar memorinya, makin besar juga model AI yang bisa dijalankan.
+
+[serius] Tapi ada faktor yang sering dilupakan, yaitu cara penagihannya. [jeda 1.2s] Di layanan serverless, kamu cuma bayar per detik saat GPU benar-benar bekerja. Kalau dipakai cuma 10 menit sehari, biayanya bisa turun lebih dari 50% dibanding sewa server yang menyala terus.
+
+[semangat] Bahkan untuk pekerjaan seperti voice over, pilihan server yang tepat bisa 2x lebih hemat! [jeda 2s]
+
+[pelan] Jadi, sebelum memilih server, hitung dulu kebutuhanmu dengan tenang. [jeda 0.5s] Pilih yang paling pas, bukan yang paling mahal.
+
+[santai] Kalau video ini membantu, jangan lupa like dan subscribe, ya. Sampai jumpa di video berikutnya!
