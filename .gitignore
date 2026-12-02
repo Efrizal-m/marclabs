@@ -1,0 +1,29 @@
+# Rahasia — JANGAN di-commit
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Audio pribadi & hasil render
+*.wav
+*.mp3
+*.flac
+*.m4a
+hasil/
+output/
+.local-volume/
+
+# Data runtime versi CPU (DATA_DIR: suara, model ~5 GB, job, cache) & log render
+cpu/data/
+data/
+*.log
+
+# Editor
+.vscode/
+.idea/

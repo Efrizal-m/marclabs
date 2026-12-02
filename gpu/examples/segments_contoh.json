@@ -1,0 +1,35 @@
+{
+  "output_name": "contoh-segmen",
+  "segments": [
+    {
+      "text": "Halo semuanya, selamat datang kembali di kanal ini!",
+      "emotion": "semangat",
+      "pause_after": 0.5
+    },
+    {
+      "text": "Hari ini kita bahas cara menghemat biaya server GPU untuk bikin konten.",
+      "emotion": "santai",
+      "pause_after": 0.4
+    },
+    {
+      "text": "Kuncinya ada pada sistem tagihan per detik dan pemilihan GPU 16GB yang paling murah.",
+      "emotion": "serius",
+      "pause_after": 1.0
+    },
+    {
+      "text": "Dengan pengaturan yang tepat, biaya GPU per video bisa di bawah Rp1.000!",
+      "emotion": "semangat",
+      "pause_after": 0.8
+    },
+    {
+      "text": "Pelan-pelan saja, tidak perlu terburu-buru.",
+      "emotion": "pelan",
+      "pause_after": 0.6
+    },
+    {
+      "text": "Terima kasih sudah menonton, sampai jumpa!",
+      "emotion": "default",
+      "pause_after": 0
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+# =============================================================================
+# Dependensi worker RunPod (dipasang di Docker image).
+#
+# PENTING:
+# - torch==2.10.0 dan torchaudio==2.10.0 (CUDA 12.8) SUDAH ADA di base image
+#   pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime. JANGAN tambahkan di sini:
+#   Dockerfile mengunci keduanya lewat constraints agar pip tidak mengunduh ulang
+#   wheel CUDA berukuran gigabyte.
+# - voxcpm==2.0.3 dipasang TERPISAH dengan `--no-deps` (lihat Dockerfile) supaya
+#   gradio, funasr, modelscope, datasets, matplotlib, dll. (>1 GB, hanya untuk
+#   demo web/training) tidak ikut terpasang. Paket di bawah ini adalah import
+#   yang benar-benar dipakai jalur inferensi voxcpm 2.0.3 (diverifikasi dari source).
+# - Versi mengikuti uv.lock resmi VoxCPM tag 2.0.3 (kombinasi yang diuji maintainer).
+# =============================================================================
+
+# RunPod Serverless SDK (>=2.2.0 memperbaiki bug refresh_worker)
+runpod==2.4.0
+
+# Jalur inferensi VoxCPM2 (import level modul di voxcpm/core.py & voxcpm/model/*)
+transformers==5.3.0
+tokenizers==0.22.2
+huggingface_hub==1.7.1
+safetensors==0.7.0
+einops==0.8.2
+pydantic>=2.7,<3
+tqdm>=4.66
+
+# Audio I/O: librosa dipakai VoxCPM2 untuk memuat audio referensi (resample ke 16 kHz)
+librosa==0.11.0
+soundfile==0.13.1
+numpy>=1.26,<3
