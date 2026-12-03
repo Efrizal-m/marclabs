@@ -1,0 +1,33 @@
+# =============================================================================
+# Dependensi Python versi CPU (VPS / laptop WSL). setup_vps.sh memasang semuanya otomatis.
+#
+# URUTAN PEMASANGAN MANUAL (di dalam venv, dari folder cpu/):
+#   1) python -m pip install torch==2.10.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+#   2) python -m pip install -r requirements.txt
+#   3) python -m pip install --no-deps voxcpm==2.0.3
+#
+# PENTING:
+# - torch==2.10.0 dan torchaudio==2.10.0 SENGAJA tidak ditulis di sini: keduanya harus dari index CPU
+#   PyTorch (wheel torch +-190 MB). Dari PyPI biasa pip mengunduh build CUDA berukuran gigabyte yang
+#   tidak berguna di mesin tanpa GPU.
+# - voxcpm==2.0.3 dipasang TERPISAH dengan --no-deps supaya gradio, funasr, modelscope, datasets,
+#   matplotlib, dll. (>1 GB, hanya untuk demo web/training) tidak ikut terpasang. Paket di bawah ini
+#   adalah import yang benar-benar dipakai jalur inferensi voxcpm 2.0.3.
+# - Tanpa runpod: SDK RunPod hanya dipakai versi gpu/.
+# - Versi sama dengan gpu/requirements.txt (mengikuti uv.lock resmi VoxCPM tag 2.0.3).
+#   Python 3.10+ (Ubuntu 22.04 = 3.10, Ubuntu 24.04 = 3.12).
+# =============================================================================
+
+# Jalur inferensi VoxCPM2 (import level modul di voxcpm/core.py & voxcpm/model/*)
+transformers==5.3.0
+tokenizers==0.22.2
+huggingface_hub==1.7.1
+safetensors==0.7.0
+einops==0.8.2
+pydantic>=2.7,<3
+tqdm>=4.66
+
+# Audio I/O: librosa dipakai VoxCPM2 untuk memuat audio referensi (resample ke 16 kHz)
+librosa==0.11.0
+soundfile==0.13.1
+numpy>=1.26,<3

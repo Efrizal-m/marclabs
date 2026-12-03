@@ -11,6 +11,10 @@ API Text-to-Speech untuk voice-over (VO) konten komersial berbahasa Indonesia de
 > Semua harga/angka performa di dokumen ini dicek per 2026-12-01. Angka kecepatan & biaya per video adalah
 > **perkiraan** — ukur sendiri dari field `timings`, `engine.load_sec`, dan `stats.rtf` di setiap respons.
 
+> Ini versi **GPU** (folder `gpu/`). Versi tanpa GPU untuk VPS / laptop WSL ada di
+> [../cpu/README.md](../cpu/README.md), dan perbandingan keduanya di [../README.md](../README.md).
+> Semua perintah di dokumen ini dijalankan dari folder `gpu/`.
+
 ## Daftar isi
 
 1. [Ringkasan arsitektur](#1-ringkasan-arsitektur)
@@ -79,10 +83,9 @@ resmi mendukung Bahasa Indonesia, berlisensi komersial, dan muat di VRAM 16 GB.
 ## 3. Struktur proyek
 
 ```
-marclabs/
+marclabs/gpu/                # folder versi GPU = build context Docker (.gitignore ada di root proyek)
 ├── Dockerfile               # base pytorch runtime 2.10.0-cuda12.8 + ffmpeg statis (multi-stage)
 ├── .dockerignore
-├── .gitignore
 ├── requirements.txt         # dependensi worker (voxcpm dipasang --no-deps di Dockerfile)
 ├── handler.py               # entrypoint RunPod: validasi, orkestrasi, MP3, base64, error handling
 ├── tts_engine.py            # wrapper VoxCPM2, cache /runpod-volume, voice registry, perakitan audio
@@ -100,6 +103,10 @@ marclabs/
 │   └── default.txt  santai.txt  semangat.txt  serius.txt  pelan.txt
 └── tests/                   # unit test (parser, audio, engine palsu, handler, client)
 ```
+
+`script_parser.py`, `audio_utils.py`, `lexicon.example.json`, `examples/`, `voices/*.txt`, serta
+`tests/test_script_parser.py` dan `tests/test_audio_utils.py` identik dengan salinannya di `../cpu/`. Ubah di
+satu folder, lalu samakan dengan `python ../sync_shared.py --copy-from gpu` (lihat [../README.md](../README.md)).
 
 ## 4. Prasyarat
 
@@ -123,10 +130,11 @@ Ikuti **[voices/README.md](voices/README.md)**. Ringkasnya:
 
 ## 6. Langkah 2 — Build & push Docker image
 
-Dari terminal **WSL** (Ubuntu), di folder proyek:
+Dari terminal **WSL** (Ubuntu), di folder `gpu/` (build context = folder ini, ditandai `.` di akhir perintah
+build):
 
 ```bash
-cd ~/runpod/marclabs
+cd ~/runpod/marclabs/gpu
 docker login
 docker build --platform linux/amd64 -t USERNAME_DOCKERHUB/marclabs-tts:v1.0.0 .
 docker push USERNAME_DOCKERHUB/marclabs-tts:v1.0.0
@@ -252,7 +260,7 @@ dipakai, set Max workers kembali ke 1.
 ## 10. Langkah 6 — Siapkan client di Windows
 
 ```powershell
-cd \\wsl.localhost\Ubuntu-26.04\home\socialcrab\runpod\marclabs   # atau salin folder proyek ke Windows
+cd \\wsl.localhost\Ubuntu-26.04\home\socialcrab\runpod\marclabs\gpu   # atau salin folder gpu ke Windows
 Copy-Item .env.example .env
 notepad .env        # isi RUNPOD_API_KEY dan RUNPOD_ENDPOINT_ID
 ```
@@ -504,7 +512,7 @@ Unit test di WSL/Linux. Test parser & client hanya butuh Python; test audio/engi
 soundfile, dan ffmpeg:
 
 ```bash
-cd ~/runpod/marclabs
+cd ~/runpod/marclabs/gpu
 python3 -m venv .venv && . .venv/bin/activate
 pip install numpy soundfile runpod==2.4.0
 sudo apt-get install -y ffmpeg          # atau set FFMPEG_BIN=/path/ke/ffmpeg

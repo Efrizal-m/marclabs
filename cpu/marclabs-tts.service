@@ -1,0 +1,55 @@
+# =============================================================================
+# marclabs-tts versi CPU: template service systemd untuk server.py.
+#
+# Dipasang otomatis oleh:   sudo bash setup_vps.sh --service
+# Script itu mengganti 4 placeholder (folder aplikasi, user, group, python venv) dengan nilai
+# sungguhan, membuang blok komentar ini, lalu menyimpannya sebagai
+# /etc/systemd/system/marclabs-tts.service. Setelah mengedit template ini, jalankan ulang
+# setup_vps.sh --service lalu: sudo systemctl restart marclabs-tts
+#
+# Konfigurasi (port, API key, DATA_DIR, thread, dll.) ada di file .env di folder aplikasi.
+# server.py membacanya sendiri, jadi sengaja TIDAK ada EnvironmentFile di sini.
+#
+# Perintah harian:
+#   journalctl -u marclabs-tts -f          log (start pertama: unduh model ~5 GB, lalu memuat model beberapa menit)
+#   systemctl status marclabs-tts          status singkat
+#   sudo systemctl restart marclabs-tts    setelah update kode atau .env (job yang sedang berjalan dihentikan)
+#   sudo systemctl stop marclabs-tts       mis. sebelum memakai tts_cli.py (model tidak muat dua kali di RAM)
+# =============================================================================
+
+[Unit]
+Description=marclabs-tts - server TTS Bahasa Indonesia VoxCPM2 (CPU)
+After=network-online.target
+Wants=network-online.target
+# Bila crash berulang (mis. dibunuh OOM killer), berhenti mencoba setelah 5 kali dalam 1 jam.
+StartLimitIntervalSec=3600
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=@APP_USER@
+Group=@APP_GROUP@
+WorkingDirectory=@APP_DIR@
+ExecStart=@PYTHON@ -u @APP_DIR@/server.py
+# Hanya pengaturan lingkungan proses. Progress bar unduhan dimatikan agar log journald rapi.
+Environment=PYTHONUNBUFFERED=1 HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_DISABLE_PROGRESS_BARS=1 TOKENIZERS_PARALLELISM=false
+Restart=on-failure
+RestartSec=30
+# Prioritas CPU rendah: SSH dan layanan lain tetap responsif saat semua core dipakai sintesis.
+Nice=10
+# SIGTERM hanya ke proses utama: server berhenti menerima job, menghentikan job yang berjalan di batas
+# chunk berikutnya (di CPU satu chunk bisa makan beberapa menit; bila semua chunk sudah selesai, MP3-nya
+# tetap disimpan), menyimpan antrean, lalu keluar. Sisa proses (mis. ffmpeg) baru dibunuh setelah itu.
+# Lewat 10 menit: dipaksa berhenti (SIGKILL); job itu tercatat FAILED saat server start lagi.
+# Model gagal dimuat (mis. RAM kurang) tidak membuat proses keluar: server.py mencoba memuat ulang sendiri.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=600
+# Pengamanan ringan. Bila service gagal start dengan status=226/NAMESPACE (VPS berbasis container
+# seperti OpenVZ/LXC), hapus baris PrivateTmp dan ProtectSystem.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

@@ -3,7 +3,9 @@
 # marclabs-tts — RunPod Serverless worker: TTS Bahasa Indonesia + zero-shot
 # voice cloning memakai VoxCPM2 (openbmb/VoxCPM2, lisensi Apache-2.0).
 #
-# Build & push (jalankan dari root proyek; WAJIB --platform linux/amd64):
+# Build & push dari folder gpu/ (build context = folder ini, berisi Dockerfile &
+# .dockerignore; WAJIB --platform linux/amd64):
+#   cd gpu
 #   docker build --platform linux/amd64 -t <user-dockerhub>/marclabs-tts:v1.0.0 .
 #   docker push <user-dockerhub>/marclabs-tts:v1.0.0
 #
