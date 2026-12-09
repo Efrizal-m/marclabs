@@ -1,0 +1,22 @@
+# Dibuat oleh deploy/install.sh (domain & email diisi otomatis). Diedit manual? Jalankan installer ulang
+# akan menimpanya. Caddy mengurus sertifikat HTTPS (Let's Encrypt, cadangan ZeroSSL bila email diisi).
+__DOMAIN__ {
+	__TLS_LINE__
+	# Webhook Runpod membawa MP3 base64 (maks. ±10 MB) + input yang ikut dikirim balik.
+	request_body {
+		max_size 20MB
+	}
+	reverse_proxy 127.0.0.1:8787 {
+		flush_interval -1
+	}
+	# Error (mis. 502 saat service restart) ditangani di sini agar Caddy tidak mencatat URI lengkap
+	# (/mcp/<token>, /runpod/webhook/<secret>) di log level ERROR. Hanya dipasang bila Caddyfile utama
+	# dikelola installer, karena error route berlaku untuk semua situs di server yang sama.
+	__ERRORS_BLOCK__
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+}

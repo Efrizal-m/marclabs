@@ -1,0 +1,41 @@
+# Deploy marclabs-mcp di belakang nginx-proxy + acme-companion (network eksternal proxy-net),
+# pola yang sama dengan logokithub-server. Jalankan lewat deploy/docker-deploy.sh.
+# Rahasia (RUNPOD_API_KEY, MCP_AUTH_TOKEN, WEBHOOK_SECRET) ada di /etc/marclabs-mcp/env di VPS,
+# di luar folder kode, supaya tidak terhapus saat upload ulang.
+name: marclabs-mcp
+
+services:
+  mcp:
+    build: .
+    image: marclabs-mcp:latest
+    container_name: marclabs-mcp
+    env_file:
+      - ${MARCLABS_ENV_FILE:-/etc/marclabs-mcp/env}
+    environment:
+      # Menimpa nilai HOST/PORT/DATA_DIR/PUBLIC_BASE_URL dari env file (yang ditulis untuk mode systemd).
+      - HOST=0.0.0.0
+      - PORT=8787
+      - DATA_DIR=/data
+      - PUBLIC_BASE_URL=https://${DOMAIN:-ai.efrizal.my.id}
+      - VIRTUAL_HOST=${DOMAIN:-ai.efrizal.my.id}
+      - VIRTUAL_PORT=8787
+      - LETSENCRYPT_HOST=${DOMAIN:-ai.efrizal.my.id}
+    # Hanya dari VPS sendiri (smoke test); akses publik lewat nginx-proxy.
+    ports:
+      - "127.0.0.1:${HOST_PORT:-8787}:8787"
+    expose:
+      - "8787"
+    volumes:
+      - data:/data
+    networks:
+      - proxy-net
+    # get_voiceover bisa menunggu sampai 120 s; beri waktu request berjalan selesai saat restart.
+    stop_grace_period: 20s
+    restart: unless-stopped
+
+volumes:
+  data:
+
+networks:
+  proxy-net:
+    external: true

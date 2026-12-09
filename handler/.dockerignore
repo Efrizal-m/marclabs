@@ -1,0 +1,16 @@
+.git
+.env
+.env.*
+!.env.example
+.venv
+venv
+data
+tests
+deploy
+.pytest_cache
+**/__pycache__
+**/*.pyc
+*.mp3
+*.log
+Dockerfile
+docker-compose.yml

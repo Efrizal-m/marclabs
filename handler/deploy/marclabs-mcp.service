@@ -1,0 +1,35 @@
+[Unit]
+Description=marclabs-tts MCP layer (Claude <-> Runpod)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=marclabs
+Group=marclabs
+WorkingDirectory=/opt/marclabs-mcp
+EnvironmentFile=/etc/marclabs-mcp/env
+ExecStart=/opt/marclabs-mcp/venv/bin/python -m marclabs_mcp
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/marclabs-mcp
+UMask=0027
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target
