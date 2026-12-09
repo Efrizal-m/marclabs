@@ -71,7 +71,7 @@ RUN set -eux; \
     gcc --version > /dev/null; \
     rm -rf /tmp/constraints.txt /root/.cache
 
-COPY handler.py tts_engine.py script_parser.py audio_utils.py test_input.json /app/
+COPY handler.py tts_engine.py script_parser.py voice_catalog.py audio_utils.py test_input.json /app/
 
 # Pre-compile bytecode aplikasi agar import saat cold start lebih cepat.
 RUN python -m compileall -q /app

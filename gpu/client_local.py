@@ -8,8 +8,9 @@ Contoh (PowerShell, dari folder proyek):
     python client_local.py ep01.txt ep02.txt ep03.txt     # batch: dikirim sekaligus, 1 cold start
     python client_local.py naskah.txt --mode runsync      # tunggu langsung (batas payload 20 MB)
     python client_local.py naskah.txt --preview           # cek tag & normalisasi lokal (gratis, tanpa GPU)
+    python client_local.py naskah.txt --voice-id TmWzLcQe # pilih pembicara dari katalog suara (id atau nama)
     python client_local.py --action warmup                # muat model (unduh pertama kali ke volume)
-    python client_local.py --action list_voices           # cek suara referensi di volume
+    python client_local.py --action list_voices           # cek katalog pembicara + suara referensi di volume
     python client_local.py --endpoint-health              # status antrean & worker endpoint
 
 Kredensial dibaca dari file .env (lihat .env.example): RUNPOD_API_KEY dan RUNPOD_ENDPOINT_ID.
@@ -305,6 +306,12 @@ def load_inline_voices(folder: Path) -> dict[str, dict]:
     return voices
 
 
+def _voice_id_from(args: argparse.Namespace) -> str | None:
+    """Pembicara: ``--voice-id`` lalu env ``TTS_VOICE_ID``; None = default katalog (atau isi file .json)."""
+    value = (getattr(args, "voice_id", None) or "").strip() or os.environ.get("TTS_VOICE_ID", "").strip()
+    return value or None
+
+
 def build_job_input(path: Path, args: argparse.Namespace) -> dict:
     """Bangun objek ``input`` untuk satu file naskah (.txt) atau segmen (.json)."""
     if not path.is_file():
@@ -327,6 +334,9 @@ def build_job_input(path: Path, args: argparse.Namespace) -> dict:
     else:
         job_input = {"script": read_text_file(path)}
     job_input.setdefault("output_name", path.stem)
+    voice_id = _voice_id_from(args)
+    if voice_id is not None and (getattr(args, "voice_id", None) or "voice_id" not in job_input):
+        job_input["voice_id"] = voice_id
 
     options: dict[str, Any] = {}
     env_emotion = os.environ.get("TTS_DEFAULT_EMOTION", "").strip()
@@ -455,6 +465,8 @@ def _report_completed(job: dict, status: dict, args: argparse.Namespace) -> bool
         size_mb = output.get("size_bytes", 0) / 1_000_000
         stats = output.get("stats") or {}
         print(f"[{name}] SELESAI -> {out_path}")
+        if output.get("voice_name"):
+            print(f"   suara {output['voice_name']} (voice_id {output.get('voice_id')})")
         print(
             f"   durasi {output.get('duration_sec', 0):.1f} s | {output.get('bitrate')} | {size_mb:.2f} MB | "
             f"{stats.get('chunks', '?')} chunk | RTF {stats.get('rtf', '?')}"
@@ -679,6 +691,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out-dir", help="Folder output (default: env TTS_OUTPUT_DIR atau folder naskah)")
     parser.add_argument("--mode", choices=("run", "runsync"), help="run (async+polling, default) atau runsync")
     parser.add_argument("--emotion", help="Emosi awal bila naskah tidak diawali tag (default: default)")
+    parser.add_argument("--voice-id", help="Pembicara dari katalog suara, id atau nama (default: env TTS_VOICE_ID, "
+                                           "lalu default katalog)")
     parser.add_argument("--bitrate", help="Bitrate MP3, mis. 128k")
     parser.add_argument("--lufs", help="Target loudness, mis. -16 (atau 'off')")
     parser.add_argument("--crossfade-ms", type=float, help="Crossfade antar potongan (ms), disarankan 20-50")
@@ -749,7 +763,11 @@ def main(argv: list[str] | None = None) -> int:
 
         jobs: list[dict] = []
         if args.action:
-            jobs.append({"name": args.action, "out": None, "payload": _payload({"action": args.action}, args)})
+            action_input: dict[str, Any] = {"action": args.action}
+            voice_id = _voice_id_from(args)
+            if args.action == "list_voices" and voice_id is not None:
+                action_input["voice_id"] = voice_id
+            jobs.append({"name": args.action, "out": None, "payload": _payload(action_input, args)})
         outputs: dict[str, str] = {}
         for path in paths:
             out_path = default_output_path(path, args)
