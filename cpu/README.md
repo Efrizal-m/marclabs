@@ -3,7 +3,8 @@
 Versi **tanpa GPU** dari marclabs-tts. Model, format naskah, tag emosi/jeda, normalisasi teks, dan hasil MP3
 **sama** dengan versi GPU (`../gpu/`), tetapi semuanya berjalan di CPU biasa:
 
-- **VPS Linux** (mis. 4 vCPU, 8 GB RAM, Ubuntu 22.04/24.04) sebagai server antrean, dipakai dari Windows lewat
+- **VPS Linux** (mis. 4 vCPU, 8 GB RAM, Ubuntu 22.04/24.04; RAM 6 GB juga bisa dengan
+  [mode hemat RAM](#11-vps-ram-6-gb-mode-hemat-ram)) sebagai server antrean, dipakai dari Windows lewat
   **SSH tunnel**, atau
 - **laptop Anda sendiri** lewat WSL2.
 
@@ -31,13 +32,14 @@ Isi folder ini:
 8. [Laptop / WSL2](#8-laptop--wsl2)
 9. [Tuning kecepatan](#9-tuning-kecepatan)
 10. [Memori: kenapa butuh swap](#10-memori-kenapa-butuh-swap)
-11. [Konfigurasi (.env)](#11-konfigurasi-env)
-12. [Referensi API server](#12-referensi-api-server)
-13. [Format naskah](#13-format-naskah)
-14. [Troubleshooting](#14-troubleshooting)
-15. [Keamanan](#15-keamanan)
-16. [Update, pengujian, uninstall](#16-update-pengujian-uninstall)
-17. [Lisensi & etika](#17-lisensi--etika)
+11. [VPS RAM 6 GB: mode hemat RAM](#11-vps-ram-6-gb-mode-hemat-ram)
+12. [Konfigurasi (.env)](#12-konfigurasi-env)
+13. [Referensi API server](#13-referensi-api-server)
+14. [Format naskah](#14-format-naskah)
+15. [Troubleshooting](#15-troubleshooting)
+16. [Keamanan](#16-keamanan)
+17. [Update, pengujian, uninstall](#17-update-pengujian-uninstall)
+18. [Lisensi & etika](#18-lisensi--etika)
 
 ---
 
@@ -111,6 +113,7 @@ cpu/
 ├── tts_cli.py            # CLI langsung di server/laptop: naskah → MP3 tanpa HTTP
 ├── pipeline.py           # validasi job, orkestrasi, MP3 (dipakai server & CLI)
 ├── tts_engine.py         # wrapper VoxCPM2 versi CPU: bf16, thread, cek RAM, kunci engine
+├── int8_quant.py         # kuantisasi int8 bobot LM untuk mode hemat RAM (LOW_MEMORY=1, butuh torch)
 ├── script_parser.py      # tag emosi/jeda + normalisasi teks Indonesia   ┐ identik dengan gpu/
 ├── audio_utils.py        # trim, crossfade, loudnorm 2-pass, encode MP3  ┘ (dicek sync_shared.py)
 ├── requirements.txt      # dependensi Python (torch CPU & voxcpm dipasang terpisah, lihat isinya)
@@ -129,7 +132,7 @@ cpu/
 | Komponen | Minimum | Catatan |
 |---|---|---|
 | CPU | 4 core / vCPU, x86_64 | Lebih banyak core = lebih cepat. bf16 native (`avx512_bf16` / `amx_bf16`) lebih cepat |
-| RAM | **8 GB + swap 8 GB** | Puncak saat model dimuat ±11 GB (perkiraan). `setup_vps.sh` membuat swap otomatis |
+| RAM | **8 GB + swap 8 GB** | Puncak saat model dimuat ±11 GB (perkiraan). `setup_vps.sh` membuat swap otomatis. RAM 6 GB + swap 8 GB: pakai [mode hemat RAM](#11-vps-ram-6-gb-mode-hemat-ram) |
 | Disk | ±20 GB kosong | Model ±5 GB, venv (PyTorch CPU dll.) ±1–2 GB, swap 8 GB, hasil job |
 | OS | Ubuntu 22.04 / 24.04 64-bit | VPS berbasis **KVM**. VPS container (OpenVZ/LXC) biasanya tidak mengizinkan swap |
 | Jaringan | Unduh ±6 GB sekali | Model dari Hugging Face + paket Python |
@@ -165,15 +168,20 @@ sudo bash setup_vps.sh --service
 Yang dikerjakan `setup_vps.sh` (±5–10 menit, aman dijalankan ulang):
 
 1. `apt-get`: `python3`, `python3-venv`, `python3-dev`, `ffmpeg`.
-2. **Swap 8 GB** di `/swapfile` bila RAM + swap < 12 GB (fallocate, cadangan dd), didaftarkan di `/etc/fstab`
-   agar tetap aktif setelah reboot, plus `vm.swappiness=10` (`/etc/sysctl.d/99-marclabs-tts.conf`).
+2. **Swap** di `/swapfile` bila RAM bebas + swap bebas < 12,5 GB (11,5 GB yang dicek saat model dimuat + 1 GB
+   cadangan untuk OS & layanan lain): minimal 8 GB, lebih besar bila kekurangannya lebih dari itu (fallocate,
+   cadangan dd); bila `/swapfile` sudah dipakai (mis. swap bawaan provider), ditambahkan sebagai `/swapfile2`.
+   Didaftarkan di `/etc/fstab` agar tetap aktif setelah reboot, plus `vm.swappiness=10`
+   (`/etc/sysctl.d/99-marclabs-tts.conf`).
 3. venv `.venv` milik user Anda: torch 2.10.0 **versi CPU** (index PyTorch CPU), `requirements.txt`, lalu
    `voxcpm==2.0.3 --no-deps`, kemudian cek semua import.
 4. `.env` dari `.env.example` dengan `TTS_API_KEY` acak (chmod 600) bila `.env` belum ada, serta folder
-   `data/voices/`.
+   `data/voices/`. Di mesin dengan RAM fisik < 7,5 GB (mis. VPS 6 GB), `.env` baru juga berisi `LOW_MEMORY=1`
+   ([mode hemat RAM](#11-vps-ram-6-gb-mode-hemat-ram): LM int8, cache KV 2048, potongan 120 karakter). `.env`
+   yang sudah ada tidak diubah.
 5. `--service`: memasang `/etc/systemd/system/marclabs-tts.service` dengan user dan path sungguhan, lalu
    enable + start.
-6. Mencetak info CPU (bf16 native atau tidak), RAM + swap bebas, dan langkah berikutnya.
+6. Mencetak info CPU (bf16 native atau tidak), status mode hemat RAM, RAM + swap bebas, dan langkah berikutnya.
 
 Opsi lain: `--download-model` (unduh model ±5 GB sekarang, sebelum service start), `--swap-size 12G`,
 `--no-swap`, `--user NAMA`, `--help`.
@@ -203,7 +211,8 @@ Urutan pada start pertama:
 
 1. Cek RAM bebas + swap bebas (butuh ±11,5 GB untuk bf16).
 2. `Mengunduh openbmb/VoxCPM2@... (sekali saja, ~5 GB)`: beberapa menit, tergantung bandwidth VPS.
-3. Memuat model ke RAM: **beberapa menit** (sebagian lewat swap).
+3. Memuat model ke RAM: **beberapa menit** (sebagian lewat swap). Dengan `LOW_MEMORY=1` ada baris tambahan, antara
+   lain `Uji kernel int8: ...` sebelum model dimuat dan `Kuantisasi int8 (lm): 252 layer, ...` sesudahnya (bagian 11).
 4. Server siap. Start berikutnya melewati langkah 2.
 
 Cek status di VPS (`"loading"` lalu `"ok"`):
@@ -286,6 +295,11 @@ python client_local.py naskah.txt --timesteps 8
 python client_local.py examples\segments_contoh.json --save-meta
 ```
 
+`--preview` memotong naskah dengan aturan server: `MAX_CHARS_PER_CHUNK`, atau 120 karakter bila `LOW_MEMORY=1`,
+selain itu 200, dibaca dari `.env` client (di laptop, client dan server memakai `.env` yang sama). Untuk VPS yang
+memakai [mode hemat RAM](#11-vps-ram-6-gb-mode-hemat-ram), tambahkan `--option max_chars_per_chunk=120` (atau
+`LOW_MEMORY=1` di `.env` client) agar jumlah potongan dan jeda di pratinjau sama dengan hasil server.
+
 Selama menunggu, client mencetak posisi antrean, lalu progres potongan (chunk) beserta perkiraan sisa waktu,
 mis. `chunk 12/31 (39%) | berjalan 18m20s | sisa ~29m02s`. Setelah selesai, client mencetak durasi audio,
 RTF, lama proses & antre, dan puncak RAM server.
@@ -337,7 +351,7 @@ python client_local.py --cancel cpu-1a2b...            # batalkan job
 | `--inline-voices DIR` | Kirim `<nama>.wav` + `<nama>.txt` langsung di request (maks. 5 MB per suara) |
 | `--option KEY=VALUE` | Opsi lanjutan, mis. `--option cfg_value=1.8 --option max_chars_per_chunk=150` |
 | `--save-meta` | Simpan timeline segmen, statistik, & peringatan ke `<nama>.meta.json` |
-| `--preview` | Parse naskah secara lokal saja (tanpa server) |
+| `--preview` | Parse naskah secara lokal saja (tanpa server). Panjang potongan: `MAX_CHARS_PER_CHUNK`, 120 bila `LOW_MEMORY=1`, selain itu 200 (dari `.env` client); server mode hemat RAM: tambah `--option max_chars_per_chunk=120` |
 | `--detach` | Kirim lalu keluar (cetak id job + perintah `--fetch`) |
 | `--fetch ID [ID ...]` | Tunggu job yang sudah dikirim, lalu simpan MP3-nya |
 | `--jobs [N]` | Tampilkan N job terbaru di server (default 20) |
@@ -387,6 +401,7 @@ normal). Bila beberapa file diproses, baris terakhir merangkum total durasi, wak
 | `--emotion`, `--bitrate`, `--lufs`, `--crossfade-ms`, `--seed`, `--timesteps`, `--option KEY=VALUE` | Sama dengan client |
 | `--lexicon file.json`, `--inline-voices DIR` | Leksikon tambahan (di atas `DATA_DIR/lexicon.json`) / suara dari folder lain |
 | `--threads N` | Jumlah thread CPU (default: semua; sama dengan `TORCH_NUM_THREADS`) |
+| `--low-memory` | Mode hemat RAM untuk VPS 6 GB (sama dengan `LOW_MEMORY=1`, bagian 11) |
 | `--save-meta` | Simpan `<nama>.meta.json` |
 | `--preview` | Parse saja, tanpa memuat model |
 | `--action warmup\|list_voices\|health` | Aksi tanpa audio (`warmup` memuat model; `list_voices` & `health` tidak) |
@@ -481,7 +496,8 @@ Tips laptop:
 |---|---|---|
 | Thread | Default: semua CPU yang bisa dipakai. Dikurangi = layanan lain lebih responsif, sintesis lebih lambat | `.env` server: `TORCH_NUM_THREADS=3`; CLI: `--threads 3` |
 | Langkah difusi | Default 10. 6–8 = ±1,3–1,8× lebih cepat, kualitas sedikit turun | `.env` server: `VOXCPM_TIMESTEPS=8`; per job: `--timesteps 8` |
-| Panjang potongan | Default 200 karakter. Lebih pendek: progres & pembatalan lebih responsif, sedikit overhead per potongan. Lebih panjang: risiko artefak naik | `MAX_CHARS_PER_CHUNK`, atau `--option max_chars_per_chunk=150` |
+| Panjang potongan | Default 200 karakter (120 di mode hemat RAM). Lebih pendek: progres & pembatalan lebih responsif, sedikit overhead per potongan. Lebih panjang: risiko artefak naik | `MAX_CHARS_PER_CHUNK`, atau `--option max_chars_per_chunk=150` |
+| Cache KV | Bawaan model 8192 posisi; tiap langkah decode memindai seluruh cache. 2048 (default mode hemat RAM) cukup untuk potongan ≤ 200 karakter + referensi ≤ 15 s. Diukur di laptop i3 (hanya bagian LM, bobot acak): langkah decode LM ±2× lebih cepat | `.env` server: `VOXCPM_MAX_LENGTH=2048` (juga tanpa `LOW_MEMORY`) |
 | Ulang otomatis | `QUALITY_RETRIES=1`: potongan berdurasi tidak wajar diulang sekali (menambah waktu bila terjadi) | `--option quality_retries=0` untuk draft |
 | dtype | bf16 (default) paling hemat RAM. float32 butuh RAM ≥ 16 GB; di CPU tanpa bf16 native mungkin lebih cepat, ukur RTF-nya | `VOXCPM_DTYPE=float32` (hanya bila RAM cukup) |
 
@@ -509,6 +525,7 @@ Ukur dari `stats.rtf`, `engine.threads`, dan `engine.peak_ram_mb` di `<nama>.met
   Ambang bisa diubah dengan `MEMORY_REQUIRED_GB`, dan cek bisa dimatikan dengan `MEMORY_CHECK=0` (risiko proses
   dibunuh OOM killer). Batas memori cgroup/systemd (`MemoryMax`) tidak ikut dihitung.
 - RAM fisik < 7 GB memunculkan peringatan: sebagian model akan berada di swap, sehingga sintesis sangat lambat.
+  Di VPS 6 GB pakai mode hemat RAM (bagian 11; peringatan baru muncul di bawah 5 GB).
 - Pantau dengan `free -h`, `htop`, atau `vmstat 5`. Bila kolom `si`/`so` terus di atas 0 **saat sintesis**, RAM
   kurang dan model bolak-balik ke swap, sehingga proses jadi sangat lambat.
 
@@ -523,7 +540,108 @@ Bila `/swapfile` sudah ada dan aktif, jangan di-`swapoff` saat sedang dipakai (b
 `/swapfile2` dengan perintah yang sama, atau jalankan `sudo bash setup_vps.sh --swap-size 12G` yang otomatis
 menambahkan kekurangannya sebagai `/swapfile2`.
 
-## 11. Konfigurasi (.env)
+## 11. VPS RAM 6 GB: mode hemat RAM
+
+Mode ini (default **mati**) membuat versi CPU bisa berjalan di VPS dengan RAM 6 GB (RAM yang terbaca sekitar
+5,3–5,8 GB) plus swap 8 GB. `setup_vps.sh` menyalakannya otomatis (`LOW_MEMORY=1`) saat membuat `.env` **baru** di
+mesin dengan RAM fisik < 7,5 GB. `.env` yang sudah ada tidak pernah diubah; setup hanya memberi saran.
+
+**Yang berubah:**
+
+| | Normal | Mode hemat RAM (`LOW_MEMORY=1`) |
+|---|---|---|
+| Lapisan Linear di `base_lm` + `residual_lm` (1,70 miliar parameter, 252 layer) | bf16, ±3,4 GB | int8 + skala per kanal, ±1,7 GB. Diubah sekali setelah model dimuat (±10 detik) |
+| Embedding teks di `base_lm` (0,15 miliar parameter) | bf16, ±0,3 GB | tetap bf16, jadi kedua LM (1,85 miliar parameter) turun dari ±3,7 GB ke ±2,0 GB |
+| Cache KV (`VOXCPM_MAX_LENGTH`) | 8192 posisi, ±0,30 GB | 2048 posisi, ±0,08 GB |
+| Panjang potongan teks default | 200 karakter | 120 karakter (`MAX_CHARS_PER_CHUNK` dan opsi job tetap menang) |
+| Peringatan RAM fisik kecil | di bawah 7 GB | di bawah 5 GB |
+| `feat_encoder`, `feat_decoder` (DiT), AudioVAE | tetap | tetap. Dengan `LOW_MEMORY_SCOPE=all`, `feat_encoder` + `feat_decoder` ikut int8 (hemat ±0,4 GB lagi, risiko kualitas lebih besar) |
+
+Ukuran bobot dan cache di tabel ini dalam GB desimal (1 GB = 1.000.000.000 byte). Ambang RAM fisik (7 GB / 5 GB),
+log, `/health`, dan `tts_cli.py` memakai GiB seperti `free -h`, jadi penghematan 1,70 GB tampil sebagai `1.58 GB`.
+
+**Perkiraan RAM saat sintesis: ±4–4,5 GB** (normal ±6–7 GB). Angka ini **perkiraan** dari ukuran bobot dan
+**belum diukur dengan model asli**. Potongan yang mencapai batas panjang voxcpm (model tidak berhenti, ±34 detik
+audio) sesaat butuh ±1,4 GiB lagi, terutama untuk decode AudioVAE: total ±5,2 GiB, yang di VPS 6 GB ditampung swap
+(perkiraan dari pengukuran dengan bobot acak). Yang sudah diukur di laptop i3-1220P (torch 2.15 CPU, kode asli
+voxcpm 2.0.3, dua LM VoxCPM2 ukuran penuh dengan **bobot acak**, tanpa DiT/AudioVAE):
+
+- kuantisasi 252 layer selesai dalam ±8 detik; RSS proses turun 1.618 MiB (±1,70 GB; bobot 3,40 GB → 1,70 GB);
+- cache KV 2048 dibanding 8192: RAM turun 216 MiB (±0,23 GB), satu langkah decode LM 506 → 241 ms, dan dengan
+  int8 217 ms. DiT difusi dan AudioVAE tidak berubah, jadi percepatan per VO lebih kecil (belum diukur).
+
+**Risiko & batasan:**
+
+- **Suara bisa sedikit berubah.** Pada uji di atas (bobot acak, input sama), keluaran LM int8 dan bf16 punya
+  kemiripan kosinus 0,990–0,997; itu bukan ukuran kualitas suara. Versi GGUF VoxCPM2 buatan komunitas menyebut
+  kualitas Q8_0 nyaris sama dengan aslinya, tetapi tanpa angka pengukuran. **Dengarkan dulu** beberapa VO
+  (bandingkan dengan dan tanpa mode ini, lihat di bawah) sebelum dipakai untuk produksi.
+- **Swap tetap wajib.** Kuantisasi baru berjalan SETELAH model dimuat, jadi puncak saat memuat tetap ±11 GB dan cek
+  RAM tetap meminta RAM bebas + swap bebas ≥ 11,5 GB. VPS 6 GB: swap 8 GB (`sudo bash setup_vps.sh` membuatnya).
+  Saat memuat, swap terpakai banyak selama beberapa menit; itu normal dan hanya sekali per start.
+- Cache 2048 cukup untuk potongan ≤ 200 karakter dengan rekaman referensi ≤ 15 detik. Potongan sangat panjang atau
+  referensi panjang bisa memenuhinya: job gagal dengan `Cache KV model penuh ...`. Kecilkan `max_chars_per_chunk`
+  atau naikkan `VOXCPM_MAX_LENGTH=4096`. Aturan ukurannya: posisi ≈ 2 × (detik referensi × 6,25) + 4 + token
+  transkrip referensi + token potongan + patch audio yang dihasilkan (6,25 per detik suara; di batas panjang voxcpm
+  sampai 6 × token potongan + 10). Contoh (perkiraan, ±3,5 karakter per token): referensi 15 detik + potongan 120
+  karakter ±290 posisi untuk prompt, ±340 di akhir normal, ±510 terburuk; referensi 60 detik ±1030 untuk prompt saja
+  dan ±1250–1410 terburuk. Minimum `VOXCPM_MAX_LENGTH` 1024 (cukup untuk referensi ≤ 30 detik dengan potongan
+  200 karakter); nilai di luar 1024–32768 diabaikan dengan peringatan.
+- Perkalian int8 memakai kernel CPU PyTorch (`_weight_int8pack_mm`). Di laptop uji (AVX2), untuk bf16 kernel ini
+  lebih cepat daripada perkalian bf16 biasa. Syarat kernel berbeda per jenis CPU: AVX2 butuh K kelipatan 8 dan baris
+  aktivasi sejajar 16 byte; AVX512 (umum di CPU VPS) butuh K kelipatan 16, baris aktivasi sejajar 32 byte, dan baris
+  bobot sejajar 16 byte. Di luar syarat itu kernel crash atau salah hitung tanpa error. Kode sengaja memakai syarat
+  yang lebih ketat dari semua varian (K kelipatan 64, alamat sejajar 64 byte, selebihnya bobot di-dequantisasi saat
+  dipakai); jangan dilonggarkan hanya karena lolos uji di CPU AVX2. Di CPU x86 tanpa AVX2 kernel itu tidak
+  tervektorisasi (lebih lambat), jadi otomatis tidak dipakai.
+- Varian AVX512 belum pernah dijalankan di mesin pengembang. Karena itu, sebelum model dimuat, server menguji kernel
+  di proses terpisah dengan bentuk bobot LM sungguhan (beberapa detik; journal: `Uji kernel int8: ...`). Bila proses
+  uji crash, macet lebih dari 120 detik, atau hasilnya salah, server tetap jalan dengan dequantisasi
+  (`int8_matmul: fallback`, peringatan di `/health`). Bila server tetap mati saat sintesis di mode ini (journal:
+  `code=killed, status=11/SEGV` atau `code=dumped`, lalu `Failed with result 'signal'`/`'core-dump'`; `sudo dmesg`:
+  `segfault at ... in libtorch_cpu.so`; job menjadi `FAILED` dengan `Server dimulai ulang saat job diproses`; di
+  terminal: `Segmentation fault`), pasang `LOW_MEMORY_FAST_MATMUL=0` (langkah LM ±2× lebih lambat).
+
+**Mengaktifkan:**
+
+```bash
+cd ~/marclabs-tts
+printf '\nLOW_MEMORY=1\n' >> .env       # server: tambahkan baris ini, lalu restart
+sudo systemctl restart marclabs-tts
+journalctl -u marclabs-tts -f           # tunggu baris "Kuantisasi int8 (lm): 252 layer, ... (hemat 1.58 GB)"
+```
+
+CLI langsung: `.venv/bin/python tts_cli.py naskah.txt --low-memory` (service dihentikan dulu). Cek dari Windows:
+`python client_local.py --server-health` → `engine.info` berisi `low_memory: true`, `quantized_layers`,
+`quantized_saved_gb` (GiB seperti `free -h`; ±1,58 untuk scope `lm`), `max_length`, dan `int8_matmul` (`fast` =
+kernel int8 dipakai). Metadata hasil (`--save-meta`) mencatat `engine.low_memory`. Pratinjau
+`client_local.py --preview` di Windows baru memakai potongan 120 karakter bila `.env` client juga berisi
+`LOW_MEMORY=1`; atau tambahkan `--option max_chars_per_chunk=120`.
+
+**Membandingkan dengan dan tanpa mode hemat RAM** (paling nyaman di laptop atau VPS 8 GB; di VPS 6 GB mode normal
+sangat lambat karena model bolak-balik ke swap):
+
+```bash
+sudo systemctl stop marclabs-tts       # model hanya boleh dimuat oleh satu proses
+LOW_MEMORY=0 .venv/bin/python tts_cli.py examples/naskah_contoh.txt --seed 7 \
+  --option max_chars_per_chunk=120 --save-meta --out-dir banding/normal
+.venv/bin/python tts_cli.py examples/naskah_contoh.txt --seed 7 \
+  --option max_chars_per_chunk=120 --save-meta --out-dir banding/hemat --low-memory
+sudo systemctl start marclabs-tts
+```
+
+Seed dan panjang potongan sama, jadi bedanya hanya bobot int8 dan ukuran cache. Dengarkan kedua MP3, lalu
+bandingkan baris ringkasan (`RTF`, `puncak RAM`) atau `stats.rtf` dan `engine.peak_ram_mb` di `*.meta.json`. Hasil
+tidak akan identik sampel demi sampel (difusi memakai noise acak), jadi nilai dengan telinga.
+
+| Variabel | Default | Keterangan |
+|---|---|---|
+| `LOW_MEMORY` | `0` | `1` = mode hemat RAM (CLI: `--low-memory`) |
+| `LOW_MEMORY_SCOPE` | `lm` | `lm` = `base_lm` + `residual_lm`; `all` = juga `feat_encoder` + `feat_decoder` |
+| `VOXCPM_MAX_LENGTH` | kosong: 2048 bila `LOW_MEMORY=1`, selain itu 8192 | Ukuran cache KV (1024–32768; aturan ukuran di atas); boleh dipakai tanpa `LOW_MEMORY` |
+| `LOW_MEMORY_FAST_MATMUL` | `1` | `1` = kernel int8, diuji dulu di proses terpisah setiap start; `0` = tanpa kernel int8 dan tanpa uji (jalan keluar bila crash) |
+
+## 12. Konfigurasi (.env)
 
 Semua variabel ada di **[.env.example](.env.example)** beserta default-nya: bagian A untuk client Windows,
 bagian B untuk server dan CLI. Server dan CLI membaca `.env` di folder `cpu/`. Environment variable asli selalu
@@ -538,6 +656,7 @@ didahulukan. Setelah mengubah `.env` server: `sudo systemctl restart marclabs-tt
 | `VOXCPM_DTYPE` | `auto` (= bfloat16) | `float32` butuh RAM jauh lebih besar |
 | `VOXCPM_TIMESTEPS` / `VOXCPM_CFG` / `VOXCPM_CLONE_MODE` | `10` / `2.0` / `ref_continuation` | Kualitas & kecepatan |
 | `MEMORY_CHECK` / `MEMORY_REQUIRED_GB` | `1` / `11.5` (bf16), `15` (float32) | Cek RAM + swap sebelum memuat model |
+| `LOW_MEMORY` / `LOW_MEMORY_SCOPE` / `VOXCPM_MAX_LENGTH` | `0` / `lm` / kosong | Mode hemat RAM untuk VPS 6 GB (bagian 11) |
 | `MAX_QUEUE` / `RESULT_TTL_HOURS` / `MAX_REQUEST_MB` | `20` / `72` / `64` | Antrean, umur hasil, batas body request |
 | `MAX_OUTPUT_MB` | `200` (1–1000) | Batas ukuran hasil per job (base64 + metadata) |
 | `MP3_BITRATE` / `TARGET_LUFS` / `CROSSFADE_MS` / `TTS_DEFAULT_EMOTION` | `128k` / `-16` / `30` / `default` | Default audio bila client tidak mengirim nilainya |
@@ -546,7 +665,7 @@ didahulukan. Setelah mengubah `.env` server: `sudo systemctl restart marclabs-tt
 Variabel versi GPU yang tidak berlaku di sini: `VOXCPM_OPTIMIZE`, `VOXCPM_DEVICE` (diabaikan), `VOLUME_ROOT`,
 `RUNPOD_*`, `COMPILE_CACHE_ON_VOLUME`.
 
-## 12. Referensi API server
+## 13. Referensi API server
 
 Base URL `http://127.0.0.1:8000` (lewat tunnel). Header: `Authorization: Bearer <TTS_API_KEY>` (wajib bila
 `TTS_API_KEY` diisi; salah/tidak ada → HTTP 401). Semua route juga tersedia di bawah `/v2/<id>/` (gaya RunPod,
@@ -593,7 +712,7 @@ curl -s -o tes.mp3 "http://127.0.0.1:8000/result/JOB_ID.mp3" -H "Authorization: 
 
 Hasil disimpan di `DATA_DIR/jobs/<id>.json` + `<id>.mp3` dan dihapus `RESULT_TTL_HOURS` jam setelah selesai.
 
-## 13. Format naskah
+## 14. Format naskah
 
 Sama persis dengan versi GPU (parser yang sama). Ringkasan:
 
@@ -614,7 +733,7 @@ Angka, rupiah, persen, tanggal, jam, dan singkatan dinormalisasi otomatis ke uca
 pelafalan istilah asing lewat leksikon (`DATA_DIR/lexicon.json` atau `--lexicon`). Daftar lengkap alias tag dan
 tabel normalisasi ada di `../gpu/README.md`, bagian 12 "Format naskah".
 
-## 14. Troubleshooting
+## 15. Troubleshooting
 
 | Gejala | Penyebab & solusi |
 |---|---|
@@ -623,7 +742,10 @@ tabel normalisasi ada di `../gpu/README.md`, bagian 12 "Format naskah".
 | `/health` lama berstatus `loading` | Start pertama: unduh ±5 GB + memuat beberapa menit. Pantau `journalctl -u marclabs-tts -f` |
 | `/health` berstatus `error`, job baru ditolak HTTP 503 `[tts_engine_error] Model gagal dimuat: ...` | Model gagal dimuat. Job yang antre tetap disimpan dan server mencoba memuat ulang otomatis (`load_retry_in_sec` di `/health`). Baca pesannya (`--server-health` atau journal), perbaiki, lalu `--action warmup` agar langsung dicoba lagi |
 | Proses mati tiba-tiba, log `Killed` / `status=9/KILL`, `sudo dmesg` berisi `Out of memory` | OOM killer: swap kurang atau aplikasi lain memakai RAM. Tambah swap, kurangi layanan lain, jangan memakai `MEMORY_CHECK=0` |
-| Jauh lebih lambat dari perkiraan, `vmstat 5` kolom `si`/`so` terus tinggi | RAM kurang saat sintesis sehingga model bolak-balik ke swap. Tutup layanan lain, jangan `float32`, atau pakai VPS dengan RAM lebih besar |
+| Jauh lebih lambat dari perkiraan, `vmstat 5` kolom `si`/`so` terus tinggi | RAM kurang saat sintesis sehingga model bolak-balik ke swap. Tutup layanan lain, jangan `float32`, pakai mode hemat RAM (`LOW_MEMORY=1`, bagian 11), atau pakai VPS dengan RAM lebih besar |
+| Job gagal `[tts_engine_error] Cache KV model penuh (VOXCPM_MAX_LENGTH=2048) ...` | Potongan teks atau rekaman referensi terlalu panjang untuk cache KV. Kecilkan `--option max_chars_per_chunk=100`, pakai referensi 5–10 detik, atau naikkan `VOXCPM_MAX_LENGTH=4096` lalu restart |
+| Service mati saat sintesis, hanya dengan `LOW_MEMORY=1`: `systemctl status` / journal `code=killed, status=11/SEGV` (atau `code=dumped`), `Failed with result 'signal'` (atau `'core-dump'`); di terminal: `Segmentation fault` | Kernel int8 PyTorch bermasalah di CPU ini (`sudo dmesg`: `segfault at ... in libtorch_cpu.so`). Pasang `LOW_MEMORY_FAST_MATMUL=0` di `.env` lalu restart (lebih lambat), atau matikan `LOW_MEMORY` |
+| Peringatan `Uji kernel int8 di proses terpisah gagal (...)` di journal / `/health` | Kernel int8 crash, macet, atau salah hitung di CPU ini; server otomatis memakai dequantisasi (`int8_matmul: fallback`, lebih lambat, hasil tetap benar). Agar uji tidak diulang setiap start: `LOW_MEMORY_FAST_MATMUL=0` |
 | Lambat dan kolom `st` di `top` tinggi | CPU steal: provider membatasi vCPU bersama. Coba di jam lain, atau paket CPU dedicated |
 | `swapon failed: Operation not permitted` / setup menyebut container | VPS OpenVZ/LXC tidak mengizinkan swap. Pilih VPS KVM, atau minta provider menambah swap |
 | Service gagal start dengan `status=226/NAMESPACE` | VPS container. Hapus baris `PrivateTmp` dan `ProtectSystem` di `marclabs-tts.service`, lalu `sudo bash setup_vps.sh --service` dan `sudo systemctl restart marclabs-tts` |
@@ -634,7 +756,7 @@ tabel normalisasi ada di `../gpu/README.md`, bagian 12 "Format naskah".
 | HTTP 403 `[forbidden] ... Host ... ditolak` / `Request dari halaman web lain ditolak` | Server tanpa `TTS_API_KEY` hanya melayani client di mesin itu (Host `127.0.0.1`/`localhost`, tanpa header Origin dari situs lain). Pakai `TTS_SERVER_URL=http://127.0.0.1:8000`, atau isi `TTS_API_KEY` (wajib untuk reverse proxy / nama host lain) |
 | HTTP 429 / 413 | Antrean penuh (`MAX_QUEUE`, default 20) / request lebih besar dari `MAX_REQUEST_MB` (biasanya `--inline-voices`) |
 | Job `CANCELLED`: `Job dibatalkan karena server berhenti; kirim ulang bila masih diperlukan.` | Service di-restart/di-stop atau VPS reboot dengan rapi saat job berjalan (job berhenti di akhir potongan yang sedang dikerjakan). Job yang antre tetap diproses setelah server start lagi. Kirim ulang naskah yang dibatalkan |
-| Job `FAILED`: `Server dimulai ulang saat job diproses; kirim ulang.` | Server mati paksa saat job berjalan: OOM killer (`sudo dmesg`), listrik/VPS mati mendadak, Ctrl+C dua kali, atau berhenti lebih dari 10 menit lalu di-`SIGKILL` systemd (`TimeoutStopSec`). Kirim ulang naskahnya |
+| Job `FAILED`: `Server dimulai ulang saat job diproses; kirim ulang.` | Server mati paksa saat job berjalan: OOM killer (`sudo dmesg`), listrik/VPS mati mendadak, Ctrl+C dua kali, atau berhenti lebih dari 10 menit lalu di-`SIGKILL` systemd (`TimeoutStopSec`). Dengan `LOW_MEMORY=1` dan journal `status=11/SEGV`: kemungkinan kernel int8, pasang `LOW_MEMORY_FAST_MATMUL=0` (baris di atas). Kirim ulang naskahnya |
 | `--fetch` mendapat 404 | Hasil sudah kedaluwarsa (`RESULT_TTL_HOURS`, default 72 jam) atau id salah. Cek `--jobs` |
 | `Suara referensi 'default' tidak ditemukan ...` | Upload `default.wav` + `default.txt` ke `DATA_DIR/voices` (bagian 5.3). Cek `--action list_voices` |
 | `Gagal mengunduh model ...` | Koneksi ke huggingface.co bermasalah atau disk penuh (`df -h`). Ulangi `sudo bash setup_vps.sh --download-model`, lalu restart service |
@@ -644,7 +766,7 @@ tabel normalisasi ada di `../gpu/README.md`, bagian 12 "Format naskah".
 | `python` tidak dikenal di Windows | Install Python 3.10+ (centang "Add to PATH"), atau pakai `py client_local.py ...` |
 | Suara kurang mirip, tempo aneh, dengung di kalimat panjang | Sama dengan versi GPU: rekaman referensi lebih bersih (8–12 s, transkrip persis), `--option max_chars_per_chunk=150`, `--option cfg_value=1.8` |
 
-## 15. Keamanan
+## 16. Keamanan
 
 - Default server hanya mendengarkan `127.0.0.1`, jadi **tidak bisa diakses dari internet**. Akses dari laptop
   lewat SSH tunnel (terenkripsi, memakai login SSH Anda).
@@ -675,7 +797,7 @@ tabel normalisasi ada di `../gpu/README.md`, bagian 12 "Format naskah".
 - Rekaman suara adalah data biometrik pribadi: `DATA_DIR` dibuat dengan izin 750, dan `data/` sudah masuk
   `.gitignore`.
 
-## 16. Update, pengujian, uninstall
+## 17. Update, pengujian, uninstall
 
 **Update kode di VPS:** jalankan lagi perintah rsync dari bagian 5.1, lalu:
 
@@ -691,6 +813,9 @@ sudo systemctl restart marclabs-tts
 cd ~/marclabs-tts          # atau ~/runpod/marclabs/cpu
 .venv/bin/python -m unittest discover -s tests -v
 ```
+
+`tests/test_int8_quant.py` (kuantisasi int8 mode hemat RAM) butuh torch: dengan `.venv` dari `setup_vps.sh` ikut
+diuji, dengan Python tanpa torch otomatis di-skip.
 
 **Uji rantai server + client tanpa model** (mis. di laptop, sebelum mengunduh 5 GB): engine palsu menghasilkan
 audio sintetis, tetapi tetap butuh `default.wav` + `default.txt` di folder suaranya:
@@ -713,7 +838,7 @@ rm -rf ~/marclabs-tts            # termasuk data/ (suara, model, hasil job)
 # Swap (opsional): sudo swapoff /swapfile && sudo rm /swapfile, lalu hapus baris /swapfile di /etc/fstab
 ```
 
-## 17. Lisensi & etika
+## 18. Lisensi & etika
 
 - **VoxCPM2**: kode & bobot Apache-2.0 ("free for commercial use"). Kartu model **melarang** penggunaan untuk
   peniruan identitas, penipuan, atau disinformasi, dan meminta konten AI diberi label.

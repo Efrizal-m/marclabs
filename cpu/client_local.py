@@ -311,6 +311,23 @@ def _env_float(name: str) -> float | None:
         raise UsageError(f"Nilai {name}={raw!r} harus angka.") from exc
 
 
+def preview_max_chars() -> int:
+    """Panjang potongan default untuk ``--preview``, aturannya sama dengan server (pipeline):
+    ``MAX_CHARS_PER_CHUNK`` (60-600) bila valid, selain itu 120 bila ``LOW_MEMORY`` aktif, selain itu 200.
+
+    Dibaca dari env/.env client: di laptop, client dan server memakai .env yang sama. Untuk server lain yang memakai
+    ``LOW_MEMORY=1``, isi baris yang sama di .env client atau pakai ``--option max_chars_per_chunk=120``.
+    """
+    low_memory = os.environ.get("LOW_MEMORY", "").strip().lower() in ("1", "true", "yes", "on", "y")
+    fallback = 120 if low_memory else 200
+    raw = os.environ.get("MAX_CHARS_PER_CHUNK", "").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return fallback
+    return int(value) if math.isfinite(value) and 60 <= int(value) <= 600 else fallback
+
+
 def _parse_lufs(raw: str | None) -> tuple[bool, float | None]:
     """Return (diset?, nilai). 'off'/'none' -> (True, None)."""
     if raw is None or not str(raw).strip():
@@ -1276,11 +1293,14 @@ def run_preview(
     *,
     base_lexicon: dict[str, str] | None = None,
     known_emotions: set[str] | None = None,
+    default_max_chars: int = 200,
 ) -> int:
     """Parse naskah secara lokal (tanpa server/model) dan tampilkan segmen, chunk, dan peringatan.
 
     ``base_lexicon`` (mis. leksikon DATA_DIR dari tts_cli.py) digabung di bawah leksikon opsi.
     ``known_emotions`` (nama suara yang tersedia) membuat tag yang tidak dikenal ikut diperingatkan.
+    ``default_max_chars``: panjang potongan bila opsi ``max_chars_per_chunk`` tidak diisi (client memakai
+    ``preview_max_chars()``; tts_cli.py mengirim default server/CLI, mis. 120 di mode hemat RAM).
     """
     try:
         import script_parser
@@ -1309,7 +1329,7 @@ def run_preview(
                 known_emotions=known,
                 lexicon=lexicon or None,
                 normalize=bool(options.get("normalize_text", True)),
-                max_chars_per_chunk=int(options.get("max_chars_per_chunk", 200)),
+                max_chars_per_chunk=int(options.get("max_chars_per_chunk", default_max_chars)),
                 **kwargs,
             )
             if "segments" in job_input:
@@ -1432,7 +1452,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.preview:
             if not paths:
                 raise UsageError("--preview butuh minimal 1 file naskah.")
-            return run_preview(paths, args)
+            return run_preview(paths, args, default_max_chars=preview_max_chars())
         if not (paths or args.action or fetch_ids or cancel_ids or args.server_health or args.jobs is not None):
             parser.print_help()
             return 2

@@ -33,6 +33,8 @@ Angka di bawah adalah **perkiraan**. Versi CPU belum diukur di VPS 4 core; ukur 
 - VPS disewa khusus untuk ini? **GPU** biasanya lebih murah untuk volume kecil sampai menengah (mis. 30 VO ×
   5 menit per bulan ±$2–3) dan jauh lebih cepat.
 - Keduanya bisa dipakai bersamaan: CPU untuk antrean yang tidak mendesak, GPU untuk yang mendesak.
+- VPS hanya 6 GB RAM? Versi CPU punya **mode hemat RAM** (`LOW_MEMORY=1`: bobot LM int8, cache KV lebih kecil;
+  swap 8 GB tetap wajib), lihat [cpu/README.md](cpu/README.md) bagian 11.
 
 ## Mulai cepat
 

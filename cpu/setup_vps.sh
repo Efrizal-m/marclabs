@@ -27,13 +27,19 @@ TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
 APT_PACKAGES=(python3 python3-venv python3-dev ffmpeg)
 SWAPFILE=/swapfile
 DEFAULT_SWAP_GB=8
+# WSL2 (swap diatur dari Windows): peringatan bila RAM + swap total di bawah angka ini.
 SWAP_THRESHOLD_GB=12
 # Sama dengan default MEMORY_REQUIRED_GB (bfloat16) di tts_engine.py: RAM bebas + swap bebas minimum.
 REQUIRED_GB=11.5
+# Cadangan di atas REQUIRED_GB untuk OS, sshd, dan proses server sebelum model dimuat (keputusan menambah swap).
+SWAP_MARGIN_GB=1
 SYSCTL_FILE=/etc/sysctl.d/99-marclabs-tts.conf
 FSTAB=/etc/fstab
 UNIT_PATH=/etc/systemd/system/$SERVICE_NAME.service
 GIB_KB=1048576
+# RAM fisik (MemTotal) di bawah 7,5 GiB (mis. VPS 6 GB): .env baru dibuat dengan LOW_MEMORY=1 (mode hemat RAM).
+LOW_MEMORY_RAM_KB=7864320
+MEMINFO_FILE=/proc/meminfo
 
 APP_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 VENV_DIR=$APP_DIR/.venv
@@ -101,10 +107,12 @@ Pemakaian: sudo bash setup_vps.sh [opsi]
 
 Memasang marclabs-tts versi CPU di folder ini ($APP_DIR):
   1. paket sistem: ${APT_PACKAGES[*]}
-  2. swap file ${DEFAULT_SWAP_GB} GB di $SWAPFILE bila RAM + swap < ${SWAP_THRESHOLD_GB} GB, plus vm.swappiness=10
+  2. swap file di $SWAPFILE bila RAM bebas + swap bebas < ${REQUIRED_GB} GB + cadangan ${SWAP_MARGIN_GB} GB (minimal
+     ${DEFAULT_SWAP_GB} GB, lebih besar bila kekurangannya lebih dari itu), plus vm.swappiness=10
      (memuat model VoxCPM2 butuh sekitar ${REQUIRED_GB} GB RAM + swap; di WSL2 swap diatur lewat .wslconfig)
   3. venv .venv: torch ${TORCH_VERSION} versi CPU, requirements.txt, voxcpm ${VOXCPM_VERSION} (--no-deps), cek import
-  4. .env dari .env.example dengan TTS_API_KEY acak (bila .env belum ada), folder DATA_DIR/voices
+  4. .env dari .env.example dengan TTS_API_KEY acak (bila .env belum ada; RAM < 7,5 GB: juga LOW_MEMORY=1),
+     folder DATA_DIR/voices
   5. opsional: unduh model (--download-model) dan service systemd (--service)
 
 Opsi:
@@ -114,8 +122,8 @@ Opsi:
                      sekarang, tanpa memuat model.
   --swap-size N      Total swap file dalam GB (mis. 8, 8G, 12G): $SWAPFILE dibuat N GB; bila
                      $SWAPFILE sudah aktif tetapi lebih kecil, kekurangannya ditambahkan sebagai
-                     ${SWAPFILE}2 (tanpa swapoff). Tanpa opsi ini, swap ${DEFAULT_SWAP_GB} GB hanya dibuat
-                     bila RAM + swap < ${SWAP_THRESHOLD_GB} GB.
+                     ${SWAPFILE}2 (tanpa swapoff). Tanpa opsi ini, swap (minimal ${DEFAULT_SWAP_GB} GB) hanya
+                     dibuat bila RAM bebas + swap bebas < ${REQUIRED_GB} GB + cadangan ${SWAP_MARGIN_GB} GB.
   --no-swap          Jangan membuat atau mengubah swap.
   --user NAMA        User pemilik .venv, .env, data & service (default: user yang memanggil sudo).
   -h, --help         Tampilkan bantuan ini.
@@ -187,11 +195,80 @@ parse_args() {
 
 # Nilai (kB) sebuah baris /proc/meminfo, 0 bila tidak ada.
 meminfo_kb() {
-    awk -v key="$1:" '$1 == key { print $2; found = 1; exit } END { if (!found) print 0 }' /proc/meminfo
+    awk -v key="$1:" '$1 == key { print $2; found = 1; exit } END { if (!found) print 0 }' "$MEMINFO_FILE"
+}
+
+# RAM fisik < 7,5 GiB: mode hemat RAM (LOW_MEMORY=1) disarankan.
+low_ram_host() {
+    local mem_kb
+    mem_kb=$(meminfo_kb MemTotal)
+    ((mem_kb > 0 && mem_kb < LOW_MEMORY_RAM_KB))
+}
+
+# Nilai LOW_MEMORY di .env bernilai "aktif" (1/true/yes/on/y, sama dengan tts_engine.env_flag)?
+env_low_memory_on() {
+    local value
+    value=$(env_file_value LOW_MEMORY "$1")
+    value=${value,,}
+    [[ $value == 1 || $value == true || $value == yes || $value == on || $value == y ]]
+}
+
+# Aktifkan LOW_MEMORY=1 di file .env yang BARU dibuat: baris '# LOW_MEMORY=...' dari .env.example diganti,
+# atau ditambahkan di akhir bila barisnya tidak ada.
+enable_low_memory() {
+    local file=$1
+    if grep -q '^#[[:space:]]*LOW_MEMORY=' "$file"; then
+        sed -i 's/^#[[:space:]]*LOW_MEMORY=.*/LOW_MEMORY=1/' "$file"
+    else
+        printf '\nLOW_MEMORY=1\n' >>"$file"
+    fi
 }
 
 kb_to_gb() {
     awk -v kb="$1" 'BEGIN { printf "%.1f", kb / 1048576 }'
+}
+
+# MemTotal (kB) -> GB untuk pesan "RAM fisik X GB (< 7,5 GB)": satu desimal seperti kb_to_gb, tetapi nilai tepat di
+# bawah ambang tidak dibulatkan menjadi 7.5 (ditulis 7.49, bukan "7.5 GB (< 7,5 GB)").
+low_ram_gb() {
+    awk -v kb="$1" -v limit="$LOW_MEMORY_RAM_KB" 'BEGIN {
+        gb = sprintf("%.1f", kb / 1048576)
+        if (kb < limit && gb * 1048576 >= limit) gb = sprintf("%.2f", int(kb * 100 / 1048576) / 100)
+        print gb
+    }'
+}
+
+# PID utama service marclabs-tts yang sedang berjalan (kosong / 0 bila tidak berjalan atau tanpa systemd).
+service_main_pid() {
+    [[ -d /run/systemd/system ]] || return 0
+    systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || true
+}
+
+# RAM anonim + swap (kB) proses service yang sedang berjalan (mis. model yang sudah dimuat): dilepas saat restart.
+service_mem_kb() {
+    local pid
+    pid=$(service_main_pid)
+    if [[ $pid =~ ^[1-9][0-9]*$ && -r /proc/$pid/status ]]; then
+        awk '$1 == "RssAnon:" || $1 == "VmSwap:" { kb += $2 } END { print kb + 0 }' "/proc/$pid/status"
+    else
+        echo 0
+    fi
+}
+
+# RAM bebas + swap bebas (kB) seperti yang dicek tts_engine.check_memory saat model dimuat. Memori service yang
+# sedang berjalan ikut dihitung (setup sering dijalankan ulang saat server hidup, mis. untuk update).
+load_avail_kb() {
+    local avail
+    avail=$(meminfo_kb MemAvailable)
+    if ((avail == 0)); then
+        avail=$(($(meminfo_kb MemFree) + $(meminfo_kb Buffers) + $(meminfo_kb Cached)))
+    fi
+    printf '%s\n' "$((avail + $(meminfo_kb SwapFree) + $(service_mem_kb)))"
+}
+
+# Kebutuhan saat model dimuat (kB): REQUIRED_GB + cadangan SWAP_MARGIN_GB.
+swap_need_kb() {
+    awk -v r="$REQUIRED_GB" -v m="$SWAP_MARGIN_GB" -v g="$GIB_KB" 'BEGIN { printf "%d", (r + m) * g }'
 }
 
 is_wsl() {
@@ -493,14 +570,23 @@ setup_swap() {
         return 0
     fi
     if [[ -z $want_gb ]]; then
-        if ((mem_kb + swap_kb >= SWAP_THRESHOLD_GB * GIB_KB)); then
-            ok "RAM $(kb_to_gb "$mem_kb") GB + swap $(kb_to_gb "$swap_kb") GB sudah >= $SWAP_THRESHOLD_GB GB; swap tambahan tidak perlu."
+        # Sama dengan cek saat model dimuat (RAM bebas + swap bebas >= REQUIRED_GB), plus cadangan untuk OS.
+        local avail_kb need_kb
+        avail_kb=$(load_avail_kb)
+        need_kb=$(swap_need_kb)
+        if ((avail_kb >= need_kb)); then
+            ok "RAM bebas + swap bebas $(kb_to_gb "$avail_kb") GB sudah >= $(kb_to_gb "$need_kb") GB ($REQUIRED_GB GB untuk memuat model + cadangan $SWAP_MARGIN_GB GB); swap tambahan tidak perlu."
             if ((swap_kb > 0)); then
                 apply_swappiness
             fi
             return 0
         fi
-        want_gb=$DEFAULT_SWAP_GB
+        # Tutup kekurangannya (dibulatkan ke atas per GB), minimal DEFAULT_SWAP_GB.
+        want_gb=$(((need_kb - avail_kb + GIB_KB - 1) / GIB_KB))
+        if ((want_gb < DEFAULT_SWAP_GB)); then
+            want_gb=$DEFAULT_SWAP_GB
+        fi
+        info "RAM bebas + swap bebas $(kb_to_gb "$avail_kb") GB < $(kb_to_gb "$need_kb") GB ($REQUIRED_GB GB untuk memuat model + cadangan $SWAP_MARGIN_GB GB): swap ${want_gb} GB ditambahkan."
         if swap_active "$SWAPFILE"; then
             # /swapfile sudah dipakai (mis. bawaan provider) tetapi totalnya masih kurang: tambah file kedua.
             target=${SWAPFILE}2
@@ -607,7 +693,8 @@ check_env_security() {
 
 setup_env_and_data() {
     step "File .env & folder data"
-    local key tmp mode
+    local key tmp mode ram_gb
+    ram_gb=$(low_ram_gb "$(meminfo_kb MemTotal)")
     if [[ -f $ENV_FILE ]]; then
         ok ".env sudah ada; tidak diubah."
         if ! as_user test -r "$ENV_FILE"; then
@@ -617,6 +704,10 @@ setup_env_and_data() {
         mode=$(stat -c %a -- "$ENV_FILE")
         if [[ $mode != 600 && $mode != 400 ]]; then
             warn ".env berisi API key tetapi izinnya $mode; disarankan: chmod 600 $ENV_FILE"
+        fi
+        if low_ram_host && ! env_low_memory_on "$ENV_FILE"; then
+            info "RAM fisik $ram_gb GB (< 7,5 GB): disarankan mode hemat RAM. .env yang sudah ada tidak diubah;"
+            info "tambahkan sendiri baris LOW_MEMORY=1 di $ENV_FILE lalu restart server (README, bagian VPS RAM 6 GB)."
         fi
     else
         [[ -f $APP_DIR/.env.example ]] || die ".env.example tidak ditemukan di $APP_DIR."
@@ -630,10 +721,21 @@ setup_env_and_data() {
                 printf '\nTTS_API_KEY=%s\n' "$key"
             } >"$tmp"
         fi
+        local low_memory=0
+        if low_ram_host; then
+            enable_low_memory "$tmp"
+            low_memory=1
+        fi
         chmod 600 "$tmp"
         chown "$APP_USER:$APP_GROUP" "$tmp"
         mv -f -- "$tmp" "$ENV_FILE"
         ok ".env dibuat dari .env.example (chmod 600) dengan TTS_API_KEY acak."
+        if ((low_memory)); then
+            ok "RAM fisik $ram_gb GB (< 7,5 GB): mode hemat RAM diaktifkan di .env (LOW_MEMORY=1)."
+            info "Bobot LM int8 + cache KV 2048 + potongan teks 120 karakter: RAM saat sintesis sekitar 4-4,5 GB"
+            info "(perkiraan). Swap tetap wajib untuk memuat model. Suara bisa sedikit berubah: dengarkan dulu"
+            info "hasilnya (README, bagian VPS RAM 6 GB). Matikan dengan LOW_MEMORY=0 di .env."
+        fi
     fi
     check_env_security
 
@@ -786,6 +888,11 @@ print_summary() {
     fi
     if [[ -d /run/systemd/system ]] && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
         running=1
+    fi
+    if env_low_memory_on "$ENV_FILE"; then
+        info "Mode hemat RAM: AKTIF (LOW_MEMORY=1 di .env). Dengarkan hasil pertama sebelum dipakai produksi."
+    elif low_ram_host; then
+        info "Mode hemat RAM: mati, padahal RAM fisik < 7,5 GB. Disarankan LOW_MEMORY=1 di .env (README)."
     fi
     avail_kb=$(meminfo_kb MemAvailable)
     swapfree_kb=$(meminfo_kb SwapFree)

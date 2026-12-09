@@ -57,6 +57,7 @@ __all__ = [
     "clear_engine_error",
     "reset_engine",
     "validate_job_input",
+    "default_max_chars_per_chunk",
     "precheck_job",
     "run_job",
     "handle_job",
@@ -309,13 +310,20 @@ def _env_lufs() -> float | None:
     return _env_number("TARGET_LUFS", -16.0, -30.0, -8.0)
 
 
+def default_max_chars_per_chunk() -> int:
+    """Default opsi ``max_chars_per_chunk``: env ``MAX_CHARS_PER_CHUNK`` (60-600), bila kosong/tidak valid 120 di
+    mode hemat RAM (``LOW_MEMORY=1``) atau 200. Opsi ``max_chars_per_chunk`` di job tetap menang."""
+    fallback = tts_engine.LOW_MEMORY_MAX_CHARS if tts_engine.low_memory_enabled() else 200
+    return int(_env_number("MAX_CHARS_PER_CHUNK", fallback, 60, 600, int))
+
+
 def _option_specs() -> dict[str, tuple[str, Any, Any, Any]]:
     """Spesifikasi opsi: key -> (jenis, batas bawah / pilihan, batas atas, default)."""
     return {
         "default_emotion": ("emotion", None, None, _env_str("TTS_DEFAULT_EMOTION", "default")),
         "normalize_text": ("bool", None, None, True),
         "lexicon": ("lexicon", None, None, {}),
-        "max_chars_per_chunk": ("int", 60, 600, _env_number("MAX_CHARS_PER_CHUNK", 200, 60, 600, int)),
+        "max_chars_per_chunk": ("int", 60, 600, default_max_chars_per_chunk()),
         "sentence_pause": ("number", 0.0, 3.0, 0.30),
         "clause_pause": ("number", 0.0, 2.0, 0.15),
         "paragraph_pause": ("number", 0.0, 5.0, 0.60),
@@ -739,7 +747,7 @@ def _run_tts(
                 "engine": {
                     key: info.get(key)
                     for key in ("engine", "model_id", "revision", "dtype", "device", "threads", "sample_rate",
-                                "load_sec")
+                                "load_sec", "low_memory", "low_memory_scope", "max_length")
                 },
                 "worker": {"hostname": _hostname(), "cold_start": cold_start, "jobs_handled": jobs_handled},
             }

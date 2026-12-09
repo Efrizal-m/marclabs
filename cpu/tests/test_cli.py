@@ -1,7 +1,7 @@
 """Uji tts_cli.py (CLI lokal versi CPU) dengan FakeEngine dan DATA_DIR sementara.
 
-Mencakup MP3 + metadata, batch .txt/.json, -o/--timesteps/--threads, --preview tanpa memuat model, exit code
-0/1/2/130, Ctrl+C (batal di batas chunk), dan pesan saat kunci engine dipegang proses lain.
+Mencakup MP3 + metadata, batch .txt/.json, -o/--timesteps/--threads/--low-memory, --preview tanpa memuat model,
+exit code 0/1/2/130, Ctrl+C (batal di batas chunk), dan pesan saat kunci engine dipegang proses lain.
 Tanpa model/torch/jaringan; butuh numpy, soundfile, dan ffmpeg (FFMPEG_BIN).
 """
 
@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -101,6 +102,7 @@ class TtsCliTest(unittest.TestCase):
             "TTS_TARGET_LUFS": "", "TTS_CROSSFADE_MS": "", "MP3_BITRATE": "", "TARGET_LUFS": "", "CROSSFADE_MS": "",
             "MAX_CHARS_PER_CHUNK": "", "QUALITY_RETRIES": "", "VOXCPM_TIMESTEPS": "", "VOXCPM_CFG": "",
             "VOXCPM_CLONE_MODE": "", "VOXCPM_DTYPE": "", "TORCH_NUM_THREADS": "", "MEMORY_CHECK": "0",
+            "LOW_MEMORY": "", "LOW_MEMORY_SCOPE": "", "VOXCPM_MAX_LENGTH": "",
         })
         self.env.start()
         self.logging_patch = mock.patch.object(self.p, "setup_logging")
@@ -191,6 +193,52 @@ class TtsCliTest(unittest.TestCase):
         self.assertEqual(os.environ["TORCH_NUM_THREADS"], "3")
         self.assertEqual(os.environ["OMP_NUM_THREADS"], "3")
         self.assertIn("3 thread", out)
+
+    def test_low_memory_flag(self):
+        text = ("Ini kalimat yang cukup panjang untuk dipotong menjadi beberapa bagian kecil, " * 4).strip() + "."
+        script = self.write("hemat.txt", text)
+        code, out, err = self.run_cli(str(script), "--save-meta", "--out-dir", str(self.dir / "normal"))
+        self.assertEqual(code, 0, err)
+        normal = json.loads((self.dir / "normal" / "hemat.meta.json").read_text(encoding="utf-8"))
+        self.assertFalse(normal["engine"]["low_memory"])
+        self.assertNotIn("hemat RAM", out)
+        self.assertEqual(os.environ.get("LOW_MEMORY"), "")
+        self.p.reset_engine()
+        code, out, err = self.run_cli(str(script), "--low-memory", "--save-meta", "--out-dir", str(self.dir / "hemat"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(os.environ["LOW_MEMORY"], "1")  # diset sebelum engine dibuat (dipulihkan oleh setUp/tearDown)
+        low = json.loads((self.dir / "hemat" / "hemat.meta.json").read_text(encoding="utf-8"))
+        self.assertTrue(low["engine"]["low_memory"])
+        self.assertGreater(low["stats"]["chunks"], normal["stats"]["chunks"], "potongan default 120 karakter")
+        self.assertIn("Mode hemat RAM aktif", out)
+        self.assertIn("int8 (hemat RAM)", out)
+        # Opsi job eksplisit tetap menang atas default mode hemat RAM.
+        code, _, err = self.run_cli(str(script), "--low-memory", "--option", "max_chars_per_chunk=600", "--save-meta",
+                                    "--out-dir", str(self.dir / "opsi"))
+        self.assertEqual(code, 0, err)
+        explicit = json.loads((self.dir / "opsi" / "hemat.meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(explicit["stats"]["chunks"], 1)
+
+    def test_low_memory_preview_matches_processing_chunks(self):
+        text = ("Ini kalimat yang cukup panjang untuk dipotong menjadi beberapa bagian kecil, " * 4).strip() + "."
+        script = self.write("pratinjau.txt", text)
+        with self.no_model():
+            code, normal, err = self.run_cli(str(script), "--preview")
+            self.assertEqual(code, 0, err)
+            code, low, err = self.run_cli(str(script), "--preview", "--low-memory")
+            self.assertEqual(code, 0, err)
+            with mock.patch.dict(os.environ, {"LOW_MEMORY": "", "MAX_CHARS_PER_CHUNK": "100"}):
+                code, env_preview, err = self.run_cli(str(script), "--preview")
+            self.assertEqual(code, 0, err)
+
+        def chunks(out):
+            texts = [line.split(":", 1)[1].strip() for line in out.splitlines() if line.strip().startswith("tts")]
+            return [re.sub(r"\s+\(\+jeda [0-9.]+ s\)$", "", text) for text in texts]
+
+        self.assertTrue(all(len(chunk) <= 200 for chunk in chunks(normal)))
+        self.assertTrue(all(len(chunk) <= 120 for chunk in chunks(low)), chunks(low))
+        self.assertGreater(len(chunks(low)), len(chunks(normal)))
+        self.assertTrue(all(len(chunk) <= 100 for chunk in chunks(env_preview)), "MAX_CHARS_PER_CHUNK dihormati")
 
     def test_save_failure_uses_fallback_name(self):
         script = self.write("kunci.txt", "Halo semuanya.")

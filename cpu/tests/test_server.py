@@ -90,6 +90,7 @@ def setUpModule():
         "MAX_SCRIPT_CHARS", "TTS_DEFAULT_EMOTION", "MP3_BITRATE", "TARGET_LUFS", "CROSSFADE_MS",
         "MAX_CHARS_PER_CHUNK", "QUALITY_RETRIES", "VOXCPM_TIMESTEPS", "VOXCPM_CFG", "VOXCPM_CLONE_MODE",
         "TTS_API_KEY", "TTS_HOST", "TTS_PORT", "MAX_QUEUE", "RESULT_TTL_HOURS", "MAX_REQUEST_MB",
+        "LOW_MEMORY", "LOW_MEMORY_SCOPE", "VOXCPM_MAX_LENGTH",
     )
     env = mock.patch.dict(os.environ, {"TTS_ENGINE": "fake", "DATA_DIR": str(data), **dict.fromkeys(blank, "")})
     env.start()

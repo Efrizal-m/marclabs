@@ -10,6 +10,10 @@ Target: VPS Linux tanpa GPU (mis. 4 vCPU, RAM 8 GB + swap) dan WSL2 di laptop. I
 - ``VoxCPMEngine``: memuat model SEKALI di CPU (bfloat16, tanpa torch.compile). Sebelum mengunduh/memuat:
   kunci ``DATA_DIR/engine.lock`` supaya model tidak dimuat dua kali (mis. server.py dan tts_cli.py
   bersamaan) dan cek RAM + swap dari ``/proc/meminfo``. Prompt cache per suara + ``torch.inference_mode()``.
+- Mode hemat RAM (``LOW_MEMORY=1``, untuk VPS RAM 6 GB): setelah model dimuat, bobot ``nn.Linear`` di
+  ``base_lm`` + ``residual_lm`` (``LOW_MEMORY_SCOPE=all``: juga ``feat_encoder`` + ``feat_decoder``) diubah ke
+  int8 (modul ``int8_quant``), cache KV dikecilkan (``VOXCPM_MAX_LENGTH``, default 2048), dan potongan teks
+  default 120 karakter (pipeline). Puncak RAM saat memuat tidak berubah, jadi swap tetap wajib.
 - ``FakeEngine``: audio sintetis deterministik untuk menguji pipeline tanpa model.
 - ``BaseTTSEngine.synthesize``: sintesis per chunk, trim hening, sisip jeda, crossfade, timeline.
 
@@ -30,6 +34,8 @@ import math
 import os
 import re
 import shutil
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -127,6 +133,15 @@ __all__ = [
     "JobCancelledError",
     "EngineLockedError",
     "MEMORY_HINT",
+    "LOW_MEMORY_SCOPES",
+    "LOW_MEMORY_MAX_LENGTH",
+    "LOW_MEMORY_MAX_CHARS",
+    "MAX_LENGTH_RANGE",
+    "low_memory_enabled",
+    "low_memory_scope",
+    "fast_matmul_enabled",
+    "kv_max_length",
+    "int8_kernel_child_check",
     "is_memory_error",
     "read_meminfo",
     "memory_snapshot",
@@ -315,12 +330,137 @@ class EngineLockedError(TTSEngineError):
 
 GIB = 1024**3
 LOW_RAM_GB = 7.0
+# Ambang peringatan RAM fisik bila mode hemat RAM aktif (VPS 6 GB: MemTotal sekitar 5,8 GiB tidak diperingatkan).
+LOW_MEMORY_RAM_GB = 5.0
 DEFAULT_REQUIRED_GB = {"bfloat16": 11.5, "float32": 15.0}
 MEMINFO_PATH = "/proc/meminfo"
 MEMORY_HINT = (
     "Saran: tambah swap (mis. 8 GB, lihat README), tutup aplikasi lain, pakai VOXCPM_DTYPE=bfloat16, "
-    "atau kecilkan max_chars_per_chunk."
+    "aktifkan mode hemat RAM (LOW_MEMORY=1), atau kecilkan max_chars_per_chunk."
 )
+
+# Mode hemat RAM (LOW_MEMORY=1)
+LOW_MEMORY_SCOPES = ("lm", "all")
+LOW_MEMORY_MAX_LENGTH = 2048  # default VOXCPM_MAX_LENGTH (cache KV) di mode hemat RAM; bawaan model 8192
+LOW_MEMORY_MAX_CHARS = 120  # default max_chars_per_chunk di mode hemat RAM (normal 200)
+# Rentang VOXCPM_MAX_LENGTH. Minimum 1024: posisi yang dibutuhkan ~= 2 x (detik referensi x 6,25) + 4 + token
+# transkrip + token potongan + patch yang dihasilkan (6,25 per detik suara); 1024 cukup untuk referensi <= 30 detik
+# dengan potongan 200 karakter. 32768 = max_position_embeddings VoxCPM2.
+MAX_LENGTH_RANGE = (1024, 32768)
+# Batas waktu uji kernel int8 di proses terpisah (mode hemat RAM, sebelum model dimuat).
+INT8_SELFTEST_TIMEOUT_SEC = 120.0
+# Awalan baris hasil ``int8_quant.py --selftest`` (= int8_quant.SELFTEST_MARKER; int8_quant butuh torch).
+_SELFTEST_MARKER = "INT8_SELFTEST"
+
+
+def low_memory_enabled() -> bool:
+    """Env ``LOW_MEMORY`` (default 0): mode hemat RAM untuk VPS RAM 6 GB."""
+    return env_flag("LOW_MEMORY", False)
+
+
+def low_memory_scope() -> str:
+    """Env ``LOW_MEMORY_SCOPE``: ``lm`` (default, base_lm + residual_lm) atau ``all`` (+ feat_encoder/decoder)."""
+    raw = os.environ.get("LOW_MEMORY_SCOPE", "").strip().lower()
+    if not raw:
+        return "lm"
+    if raw not in LOW_MEMORY_SCOPES:
+        logger.warning("LOW_MEMORY_SCOPE=%r tidak dikenal (pakai lm atau all); memakai lm.", raw)
+        return "lm"
+    return raw
+
+
+def fast_matmul_enabled() -> bool:
+    """Env ``LOW_MEMORY_FAST_MATMUL`` (default 1). 0 = selalu dequantisasi on-the-fly (lebih lambat).
+
+    Jalan keluar bila kernel int8 torch bermasalah di CPU tertentu (kernel hanya diuji di CPU AVX2). Dengan 1,
+    kernel diuji dulu di proses terpisah sebelum model dimuat (``int8_kernel_child_check``).
+    """
+    return env_flag("LOW_MEMORY_FAST_MATMUL", True)
+
+
+def kv_max_length(low_memory: bool | None = None) -> int | None:
+    """Panjang cache KV model dari env ``VOXCPM_MAX_LENGTH`` (``MAX_LENGTH_RANGE``, 1024-32768).
+
+    Kosong/tidak valid/di luar rentang -> 2048 bila mode hemat RAM aktif, selain itu None (bawaan model, 8192).
+    ``low_memory=None`` membaca env ``LOW_MEMORY``.
+    """
+    if low_memory is None:
+        low_memory = low_memory_enabled()
+    default = LOW_MEMORY_MAX_LENGTH if low_memory else None
+    raw = os.environ.get("VOXCPM_MAX_LENGTH", "").strip()
+    if not raw:
+        return default
+    low, high = MAX_LENGTH_RANGE
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("VOXCPM_MAX_LENGTH=%r bukan bilangan bulat; memakai %s.", raw, default or "bawaan model")
+        return default
+    if not low <= value <= high:
+        logger.warning(
+            "VOXCPM_MAX_LENGTH=%r di luar rentang %d-%d; memakai %s.", raw, low, high, default or "bawaan model"
+        )
+        return default
+    return value
+
+
+def _signal_name(number: int) -> str:
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return str(number)
+
+
+def _selftest_result(stdout: str) -> dict | None:
+    """Baris ``INT8_SELFTEST {json}`` terakhir dari keluaran ``int8_quant.py --selftest``; None bila tidak ada."""
+    for line in reversed(stdout.splitlines()):
+        marker, _, payload = line.strip().partition(" ")
+        if marker != _SELFTEST_MARKER:
+            continue
+        try:
+            result = json.loads(payload)
+        except ValueError:
+            return None
+        return result if isinstance(result, dict) else None
+    return None
+
+
+def int8_kernel_child_check(timeout: float = INT8_SELFTEST_TIMEOUT_SEC) -> tuple[bool, str]:
+    """Uji kernel int8 torch di PROSES TERPISAH (``python int8_quant.py --selftest``, bentuk produksi).
+
+    Dipanggil sebelum model dimuat bila ``LOW_MEMORY=1`` dan ``LOW_MEMORY_FAST_MATMUL=1``. Crash kernel (segfault /
+    SIGILL, mis. varian AVX512 yang belum pernah diuji) hanya mematikan proses uji, bukan server: return
+    ``(False, alasan)`` untuk sinyal, timeout, exit selain 0, atau keluaran yang tidak dikenali; ``(True, ringkasan)``
+    bila lulus (atau bila jalur cepat memang tidak dipakai di CPU ini).
+    """
+    script = Path(__file__).resolve().parent / "int8_quant.py"
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script), "--selftest"], stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"tidak selesai dalam {timeout:g} detik"
+    except OSError as exc:
+        return False, f"proses uji gagal dijalankan ({exc})"
+    if proc.returncode < 0:
+        return False, f"proses uji mati karena sinyal {_signal_name(-proc.returncode)}"
+    result = _selftest_result(proc.stdout or "")
+    if proc.returncode != 0:
+        problems = [str(item) for item in (result or {}).get("problems") or []]
+        lines = (proc.stderr or "").strip().splitlines()
+        detail = "; ".join(problems[:3]) or (lines[-1][:300] if lines else "")
+        return False, f"exit {proc.returncode}" + (f": {detail}" if detail else "")
+    if result is None or result.get("ok") is not True:
+        return False, "keluaran proses uji tidak dikenali"
+    if not result.get("fast"):
+        return True, str(result.get("reason") or "jalur cepat tidak dipakai di CPU ini")
+    return True, (
+        f"{result.get('calls')} panggilan kernel cocok dengan referensi "
+        f"(kapabilitas {result.get('capability') or '?'}, {result.get('seconds')} s)"
+    )
+
+
 _MEMORY_ERROR_MARKERS = (
     "out of memory", "outofmemory", "cannot allocate memory", "can't allocate memory", "bad_alloc",
     "not enough memory",
@@ -390,7 +530,7 @@ def required_memory_gb(dtype: str = "bfloat16") -> float:
 
 
 def _memory_error_message(
-    dtype: str, required: float, snapshot: dict, extra: list[str]
+    dtype: str, required: float, snapshot: dict, extra: list[str], low_memory: bool = False
 ) -> str:
     ram_available = snapshot.get("ram_available_gb") or 0.0
     swap_free = snapshot.get("swap_free_gb") or 0.0
@@ -414,6 +554,11 @@ def _memory_error_message(
         + (", atau pakai VOXCPM_DTYPE=bfloat16 (float32 butuh RAM jauh lebih besar)." if dtype == "float32" else "."),
         "Untuk melewati pengecekan ini (risiko proses dihentikan OOM killer): set MEMORY_CHECK=0.",
     ]
+    if low_memory:
+        lines.append(
+            "Catatan: mode hemat RAM (LOW_MEMORY=1) hanya mengecilkan RAM saat sintesis; puncak saat model dimuat "
+            "tetap sama, jadi swap tetap wajib."
+        )
     lines.extend(extra)
     return "\n".join(lines)
 
@@ -424,18 +569,23 @@ def check_memory(
     enabled: bool | None = None,
     required_gb: float | None = None,
     meminfo_text: str | None = None,
+    low_memory: bool | None = None,
 ) -> list[str]:
     """Pastikan RAM bebas + swap bebas cukup SEBELUM model diunduh/dimuat.
 
     Raise ``TTSEngineError`` (pesan berisi langkah menambah swap) bila kurang. Return daftar peringatan
-    (mis. RAM fisik < 7 GB). ``enabled=None`` membaca env ``MEMORY_CHECK`` (default 1). Di luar Linux
-    (tanpa /proc/meminfo) pengecekan dilewati.
+    (RAM fisik < 7 GB, atau < 5 GB di mode hemat RAM). ``enabled=None`` membaca env ``MEMORY_CHECK``
+    (default 1); ``low_memory=None`` membaca env ``LOW_MEMORY``. Kebutuhan RAM + swap untuk memuat sama di
+    kedua mode (kuantisasi int8 baru dijalankan setelah model dimuat). Di luar Linux (tanpa /proc/meminfo)
+    pengecekan dilewati.
     """
     if enabled is None:
         enabled = env_flag("MEMORY_CHECK", True)
     if not enabled:
         logger.info("Cek RAM dilewati (MEMORY_CHECK=0).")
         return []
+    if low_memory is None:
+        low_memory = low_memory_enabled()
     snapshot = memory_snapshot(meminfo_text)
     if snapshot is None or snapshot.get("ram_available_gb") is None:
         logger.info("Cek RAM dilewati: /proc/meminfo tidak tersedia (bukan Linux).")
@@ -446,17 +596,22 @@ def check_memory(
     swap_free = snapshot.get("swap_free_gb") or 0.0
     available = ram_available + swap_free
     warnings: list[str] = []
-    if 0.0 < ram_total < LOW_RAM_GB:
+    if low_memory and 0.0 < ram_total < LOW_MEMORY_RAM_GB:
+        warnings.append(
+            f"RAM fisik hanya {ram_total:.1f} GB (< {LOW_MEMORY_RAM_GB:g} GB) walau mode hemat RAM (LOW_MEMORY=1) "
+            "aktif: sebagian model tetap berada di swap, sehingga sintesis sangat lambat."
+        )
+    elif not low_memory and 0.0 < ram_total < LOW_RAM_GB:
         warnings.append(
             f"RAM fisik hanya {ram_total:.1f} GB (< {LOW_RAM_GB:g} GB): sebagian model akan berada di swap, "
-            "sehingga sintesis sangat lambat."
+            "sehingga sintesis sangat lambat. Aktifkan mode hemat RAM: LOW_MEMORY=1 (lihat README)."
         )
     logger.info(
-        "Cek RAM: tersedia %.1f GB (RAM bebas %.1f + swap bebas %.1f), dibutuhkan %.1f GB untuk %s.",
-        available, ram_available, swap_free, required, dtype,
+        "Cek RAM: tersedia %.1f GB (RAM bebas %.1f + swap bebas %.1f), dibutuhkan %.1f GB untuk %s%s.",
+        available, ram_available, swap_free, required, dtype, " (mode hemat RAM)" if low_memory else "",
     )
     if available < required:
-        raise TTSEngineError(_memory_error_message(dtype, required, snapshot, warnings))
+        raise TTSEngineError(_memory_error_message(dtype, required, snapshot, warnings, low_memory))
     for message in warnings:
         logger.warning("%s", message)
     return warnings
@@ -1094,24 +1249,40 @@ def resolve_model_dir(model_id: str, revision: str | None) -> tuple[Path, str]:
     return local, "hf-download"
 
 
-def prepare_model_dir(model_dir: str | Path, dtype: str, work_root: str | Path | None = None) -> Path:
-    """Siapkan folder model dengan dtype tertentu.
+def prepare_model_dir(
+    model_dir: str | Path,
+    dtype: str,
+    work_root: str | Path | None = None,
+    *,
+    max_length: int | None = None,
+) -> Path:
+    """Siapkan folder model dengan dtype dan/atau panjang cache KV tertentu.
 
-    VoxCPM2 hanya membaca dtype dari ``config.json``. Bila dtype yang diminta berbeda, dibuat folder
-    berisi symlink ke semua file asli + ``config.json`` hasil patch (tanpa menyalin bobot), default di
-    ``DATA_DIR/tmp/voxcpm-model``.
+    VoxCPM2 membaca dtype dan ``max_length`` (ukuran cache KV statis base_lm & residual_lm, bawaan 8192) hanya
+    dari ``config.json``. Bila nilai yang diminta berbeda, dibuat folder berisi symlink ke semua file asli +
+    ``config.json`` hasil patch (tanpa menyalin bobot), default di ``DATA_DIR/tmp/voxcpm-model``.
+    ``dtype="auto"`` = dtype tidak diubah; ``max_length=None`` = cache KV tidak diubah.
     """
     target = _normalize_dtype(dtype)
     source = Path(model_dir)
-    if target == "auto":
+    if target == "auto" and max_length is None:
         return source
     config = json.loads((source / "config.json").read_text(encoding="utf-8"))
     current = _DTYPE_ALIASES.get(str(config.get("dtype", "bfloat16")).strip().lower(), str(config.get("dtype")))
-    if current == target:
+    patch: dict[str, Any] = {}
+    if target != "auto" and current != target:
+        patch["dtype"] = target
+    if max_length is not None and config.get("max_length") != int(max_length):
+        patch["max_length"] = int(max_length)
+    if not patch:
         return source
     root = Path(work_root) if work_root is not None else STORAGE.tmp_dir / "voxcpm-model"
     digest = hashlib.sha1(str(source.resolve()).encode("utf-8")).hexdigest()[:10]
-    out = root / f"{target}-{digest}"
+    label = patch.get("dtype") or (target if target != "auto" else current)
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "", str(label)) or "model"
+    if "max_length" in patch:
+        name += f"-len{patch['max_length']}"
+    out = root / f"{name}-{digest}"
     out.mkdir(parents=True, exist_ok=True)
     for item in source.iterdir():
         if item.name == "config.json":
@@ -1128,11 +1299,13 @@ def prepare_model_dir(model_dir: str | Path, dtype: str, work_root: str | Path |
             link.unlink()
         os.symlink(real, link, target_is_directory=real.is_dir())
     patched = dict(config)
-    patched["dtype"] = target
+    patched.update(patch)
     tmp = out / "config.json.tmp"
     tmp.write_text(json.dumps(patched, indent=2), encoding="utf-8")
     os.replace(tmp, out / "config.json")
-    logger.info("Folder model dtype %s disiapkan: %s", target, out)
+    logger.info(
+        "Folder model (%s) disiapkan: %s", ", ".join(f"{key}={value}" for key, value in patch.items()), out
+    )
     return out
 
 
@@ -1442,8 +1615,12 @@ class VoxCPMEngine(BaseTTSEngine):
     """Wrapper VoxCPM2 (voxcpm==2.0.3) khusus CPU dengan warm loading & prompt cache per suara.
 
     Urutan saat dibuat: kunci ``engine.lock`` -> cek RAM + swap -> set thread torch -> cari/unduh model ->
-    ``VoxCPM.from_pretrained(..., device="cpu", optimize=False, load_denoiser=False)``. Bila gagal, kunci
-    dilepas lagi.
+    ``VoxCPM.from_pretrained(..., device="cpu", optimize=False, load_denoiser=False)`` -> (mode hemat RAM)
+    kuantisasi int8. Bila gagal, kunci dilepas lagi.
+
+    ``low_memory=True``: bobot ``nn.Linear`` di submodul ``low_memory_scope`` (``lm`` / ``all``) diubah ke int8
+    setelah model dimuat. ``max_length``: ukuran cache KV (None = bawaan model). ``fast_matmul=False``: kernel
+    int8 torch tidak dipakai (dequantisasi on-the-fly).
     """
 
     engine_name = "voxcpm"
@@ -1459,6 +1636,10 @@ class VoxCPMEngine(BaseTTSEngine):
         threads: int | None = None,
         memory_check: bool | None = None,
         lock_path: str | Path | None = None,
+        low_memory: bool = False,
+        low_memory_scope: str = "lm",
+        max_length: int | None = None,
+        fast_matmul: bool = True,
     ) -> None:
         super().__init__(registry)
         started = time.perf_counter()
@@ -1471,6 +1652,15 @@ class VoxCPMEngine(BaseTTSEngine):
             logger.warning("%s", dtype_warning)
             self._load_warnings.append(dtype_warning)
         self.threads = max(1, int(threads)) if threads else torch_num_threads()
+        self.low_memory = bool(low_memory)
+        scope = str(low_memory_scope or "lm").strip().lower()
+        if scope not in LOW_MEMORY_SCOPES:
+            raise TTSEngineError(f"LOW_MEMORY_SCOPE tidak valid: {low_memory_scope!r} (pakai lm atau all).")
+        self.low_memory_scope = scope
+        self.fast_matmul = bool(fast_matmul)
+        self.requested_max_length = int(max_length) if max_length is not None else None
+        self.max_length: int | None = self.requested_max_length  # diperbarui dari cache KV model setelah dimuat
+        self.quant_stats: dict | None = None
         self.model: Any = None
         self.tts: Any = None
         self.model_dir: Path | None = None
@@ -1491,12 +1681,14 @@ class VoxCPMEngine(BaseTTSEngine):
             raise
         self.load_sec = time.perf_counter() - started
         logger.info(
-            "VoxCPM2 siap dalam %.1f s | device=cpu dtype=%s threads=%d sr=%d sumber=%s",
+            "VoxCPM2 siap dalam %.1f s | device=cpu dtype=%s threads=%d sr=%d sumber=%s | hemat RAM %s | "
+            "cache KV %s",
             self.load_sec, self.dtype, self.threads, self._sr, self.model_source,
+            f"aktif ({self.low_memory_scope})" if self.low_memory else "mati", self.max_length or "bawaan",
         )
 
     def _load(self, memory_check: bool | None) -> None:
-        for message in check_memory(self.dtype, enabled=memory_check):
+        for message in check_memory(self.dtype, enabled=memory_check, low_memory=self.low_memory):
             if message not in self._load_warnings:
                 self._load_warnings.append(message)
         configure_thread_env(self.threads)
@@ -1515,8 +1707,8 @@ class VoxCPMEngine(BaseTTSEngine):
 
         snapshot, source = resolve_model_dir(self.model_id, self.revision)
         try:
-            self.model_dir = prepare_model_dir(snapshot, self.dtype)
-        except OSError as exc:
+            self.model_dir = prepare_model_dir(snapshot, self.dtype, max_length=self.requested_max_length)
+        except (OSError, ValueError) as exc:
             raise TTSEngineError(f"Gagal menyiapkan folder model {self.dtype}: {exc}") from exc
         self.model_source = source
 
@@ -1526,6 +1718,8 @@ class VoxCPMEngine(BaseTTSEngine):
             raise TTSEngineError(
                 f"Paket voxcpm belum terpasang atau gagal di-import ({exc}). Jalankan: pip install -r requirements.txt"
             ) from exc
+        if self.low_memory and self.fast_matmul:
+            self._check_int8_kernel()  # sebelum model dimuat: proses masih kecil
         try:
             self.model = VoxCPM.from_pretrained(
                 str(self.model_dir), load_denoiser=False, optimize=False, device="cpu"
@@ -1548,8 +1742,132 @@ class VoxCPMEngine(BaseTTSEngine):
                 logger.warning("%s", note)
                 self._load_warnings.append(note)
                 self.dtype = actual
+        if self.low_memory:
+            self._quantize()
+        caches = self._kv_caches()
+        if caches:
+            try:
+                self.max_length = int(caches[0].max_length)
+            except (TypeError, ValueError, AttributeError):
+                pass
         # Model dibangun dalam fp32 lalu di-cast; kembalikan RAM bekas ke OS sebelum job pertama.
         release_process_memory()
+
+    def _check_int8_kernel(self) -> None:
+        """Mode hemat RAM + kernel int8: uji kernel di proses terpisah (``int8_kernel_child_check``).
+
+        Gagal, crash, atau timeout -> jalur cepat dimatikan (dequantisasi, lebih lambat) dengan peringatan; model
+        tetap dimuat. Uji di dalam proses (``int8_quant.fast_kernel_available``) tetap berjalan sebagai gerbang kedua.
+        """
+        logger.info("Mode hemat RAM: menguji kernel int8 di proses terpisah...")
+        ok, detail = int8_kernel_child_check()
+        if ok:
+            logger.info("Uji kernel int8: %s.", detail)
+            return
+        note = (
+            f"Uji kernel int8 di proses terpisah gagal ({detail}); perkalian int8 memakai dequantisasi (lebih "
+            "lambat). Untuk melewati uji ini dan langsung memakai dequantisasi: LOW_MEMORY_FAST_MATMUL=0."
+        )
+        logger.warning("%s", note)
+        self._load_warnings.append(note)
+        self.fast_matmul = False
+
+    def _quantize(self) -> None:
+        """Mode hemat RAM: bobot nn.Linear di scope ``low_memory_scope`` -> int8 (modul int8_quant, butuh torch)."""
+        try:
+            import int8_quant  # lazy: butuh torch
+        except ImportError as exc:
+            raise TTSEngineError(
+                f"Mode hemat RAM (LOW_MEMORY=1) tidak bisa dipakai: modul int8_quant gagal di-import ({exc}). "
+                "Matikan dengan LOW_MEMORY=0, atau pasang ulang dependensi (README)."
+            ) from exc
+        logger.info("Mode hemat RAM: mengubah bobot %s ke int8...", self.low_memory_scope)
+        try:
+            stats = int8_quant.quantize_model(
+                self.tts, self.low_memory_scope, fast=None if self.fast_matmul else False,
+                release=release_process_memory,
+            )
+        except Exception as exc:  # noqa: BLE001
+            message = f"Kuantisasi int8 (LOW_MEMORY=1) gagal: {type(exc).__name__}: {exc}."
+            if is_memory_error(exc):
+                message += f" RAM tidak cukup. {MEMORY_HINT}"
+            message += " Untuk memuat model tanpa kuantisasi: LOW_MEMORY=0."
+            raise TTSEngineError(message) from exc
+        self.quant_stats = stats.to_dict()
+        if stats.missing:
+            note = f"Mode hemat RAM: submodul {', '.join(stats.missing)} tidak ada di model; dilewati."
+            logger.warning("%s", note)
+            self._load_warnings.append(note)
+        if not stats.layers:
+            note = (
+                "Mode hemat RAM aktif, tetapi tidak ada layer nn.Linear yang bisa dikuantisasi (RAM tidak berkurang)."
+            )
+            logger.warning("%s", note)
+            self._load_warnings.append(note)
+        # GB di log & info() = GiB, sama dengan free -h dan ram_total_gb.
+        logger.info(
+            "Kuantisasi int8 (%s): %d layer, bobot %.2f GB -> %.2f GB (hemat %.2f GB) dalam %.1f s; matmul %s.",
+            self.low_memory_scope, stats.layers, stats.bytes_before / GIB, stats.bytes_after / GIB,
+            stats.bytes_saved / GIB, stats.seconds, stats.matmul,
+        )
+
+    def _kv_caches(self) -> list[Any]:
+        """Cache KV statis base_lm & residual_lm (StaticKVCache voxcpm) yang ada di model."""
+        caches = []
+        for name in ("base_lm", "residual_lm"):
+            cache = getattr(getattr(self.tts, name, None), "kv_cache", None)
+            if cache is not None and hasattr(cache, "max_length"):
+                caches.append(cache)
+        return caches
+
+    def _stale_kv_caches(self) -> list[Any]:
+        """Cache KV dengan ``current_length`` > ``max_length``: sisa ``fill_caches`` yang gagal (prompt > cache)."""
+        stale = []
+        for cache in self._kv_caches():
+            try:
+                if int(cache.current_length) > int(cache.max_length):
+                    stale.append(cache)
+            except (TypeError, ValueError, AttributeError):
+                continue
+        return stale
+
+    def _reset_stale_kv_caches(self) -> None:
+        """Nolkan penghitung cache KV yang tertinggal > ``max_length``.
+
+        voxcpm 2.0.3 ``StaticKVCache.fill_caches`` menyetel ``current_length`` SEBELUM menyalin tensor; bila prompt
+        lebih panjang dari cache, salinannya gagal dan nilainya tertinggal sampai prefill berikutnya berhasil. Aman:
+        ``fill_caches`` selalu menimpanya sebelum cache dipakai (prefill tidak membaca cache statis).
+        """
+        for cache in self._stale_kv_caches():
+            try:
+                cache.current_length = 0
+            except (TypeError, ValueError, AttributeError):
+                continue
+
+    def _kv_cache_overflowed(self, exc: BaseException) -> bool:
+        """True bila error terjadi karena cache KV penuh.
+
+        voxcpm 2.0.3: ``StaticKVCache.step()`` -> ``ValueError("KV cache is full")`` saat generasi, dan bila prompt
+        (referensi + teks) sudah lebih panjang dari cache, ``fill_caches`` menyetel ``current_length`` > ``max_length``
+        lalu gagal menyalin tensor (RuntimeError ukuran tidak cocok). Kondisi kedua hanya dihitung untuk RuntimeError;
+        ``generate_chunk`` menolkan penghitung yang tertinggal sebelum setiap percobaan, jadi nilainya pasti berasal
+        dari percobaan ini.
+        """
+        if isinstance(exc, ValueError) and "kv cache is full" in str(exc).lower():
+            return True
+        return isinstance(exc, RuntimeError) and bool(self._stale_kv_caches())
+
+    def _kv_full_message(self, text: str) -> str:
+        if self.max_length:
+            size = f"VOXCPM_MAX_LENGTH={self.max_length}"
+        else:
+            size = "ukuran bawaan model"
+        return (
+            f"Cache KV model penuh ({size}) saat membuat potongan {len(text)} karakter: rekaman referensi + "
+            "transkripnya + teks potongan + audio yang dihasilkan melebihi kapasitas cache. Solusi: perkecil "
+            "max_chars_per_chunk (mis. --option max_chars_per_chunk=100), pakai rekaman referensi yang lebih pendek "
+            "(5-10 detik), atau naikkan VOXCPM_MAX_LENGTH (mis. 4096; sedikit lebih banyak RAM) lalu restart."
+        )
 
     @property
     def sample_rate(self) -> int:
@@ -1619,12 +1937,19 @@ class VoxCPMEngine(BaseTTSEngine):
         for attempt in range(2):
             if seed is not None:
                 torch.manual_seed(int(seed))
+            # Sisa overflow job/percobaan sebelumnya tidak boleh membuat error lain terbaca sebagai "cache KV penuh".
+            self._reset_stale_kv_caches()
             try:
                 return self._generate_once(text, voice, options, clone_mode)
             except TTSEngineError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                if attempt > 0 or not is_memory_error(exc):
+                memory_error = is_memory_error(exc)  # dicek dulu: RAM habis tetap diulang sekali
+                if not memory_error and self._kv_cache_overflowed(exc):
+                    logger.warning("Cache KV penuh (%s: %s).", type(exc).__name__, str(exc)[:300])
+                    self._reset_stale_kv_caches()
+                    raise TTSEngineError(self._kv_full_message(text)) from exc
+                if attempt > 0 or not memory_error:
                     raise
             # Di luar blok except: tensor percobaan yang gagal sudah dilepas, jadi malloc_trim benar-benar
             # bisa mengembalikan RAM sebelum mencoba lagi.
@@ -1662,7 +1987,22 @@ class VoxCPMEngine(BaseTTSEngine):
             "default_clone_mode": os.environ.get("VOXCPM_CLONE_MODE", "ref_continuation"),
             "voxcpm_version": _package_version("voxcpm"),
             "torch_version": getattr(self._torch, "__version__", None),
+            **self._low_memory_info(),
             "warnings": list(self._load_warnings),
+        }
+
+    def _low_memory_info(self) -> dict:
+        """Status mode hemat RAM untuk info()/health: scope, cache KV, jumlah layer int8, byte yang dihemat."""
+        stats = self.quant_stats or {}
+        saved = int(stats.get("bytes_saved") or 0)
+        return {
+            "low_memory": self.low_memory,
+            "low_memory_scope": self.low_memory_scope if self.low_memory else None,
+            "max_length": self.max_length,
+            "quantized_layers": int(stats.get("layers") or 0),
+            "quantized_saved_bytes": saved,
+            "quantized_saved_gb": round(saved / GIB, 2),  # GiB seperti ram_total_gb / free -h
+            "int8_matmul": stats.get("matmul") if self.low_memory else None,
         }
 
 
@@ -1737,6 +2077,8 @@ class FakeEngine(BaseTTSEngine):
             "sample_rate": self._sr,
             "load_sec": 0.0,
             "chunk_delay": self._chunk_delay,
+            # Engine palsu tidak punya bobot: LOW_MEMORY hanya mengubah default potongan teks (pipeline).
+            "low_memory": low_memory_enabled(),
             "warnings": list(self._load_warnings),
         }
 
@@ -1750,7 +2092,8 @@ def create_engine_from_env() -> BaseTTSEngine:
     """Buat engine dari environment (``TTS_ENGINE=voxcpm|fake``). Folder data dibuat bila belum ada.
 
     voxcpm membaca MODEL_ID, MODEL_REVISION, MODEL_DIR, VOXCPM_DTYPE, TORCH_NUM_THREADS, MEMORY_CHECK,
-    MEMORY_REQUIRED_GB; fake membaca FAKE_SAMPLE_RATE, FAKE_FAIL_ON, FAKE_CHUNK_DELAY.
+    MEMORY_REQUIRED_GB, LOW_MEMORY, LOW_MEMORY_SCOPE, LOW_MEMORY_FAST_MATMUL, VOXCPM_MAX_LENGTH; fake membaca
+    FAKE_SAMPLE_RATE, FAKE_FAIL_ON, FAKE_CHUNK_DELAY.
     """
     kind = os.environ.get("TTS_ENGINE", "voxcpm").strip().lower() or "voxcpm"
     if kind not in ("voxcpm", "fake"):
@@ -1769,6 +2112,7 @@ def create_engine_from_env() -> BaseTTSEngine:
     for name in ("VOXCPM_DEVICE", "VOXCPM_OPTIMIZE"):
         if os.environ.get(name, "").strip():
             logger.warning("%s diabaikan di versi CPU (selalu device=cpu tanpa torch.compile).", name)
+    low_memory = low_memory_enabled()
     return VoxCPMEngine(
         registry,
         model_id=os.environ.get("MODEL_ID", "").strip() or DEFAULT_MODEL_ID,
@@ -1777,4 +2121,8 @@ def create_engine_from_env() -> BaseTTSEngine:
         threads=torch_num_threads(),
         memory_check=env_flag("MEMORY_CHECK", True),
         lock_path=storage.lock_path,
+        low_memory=low_memory,
+        low_memory_scope=low_memory_scope(),
+        max_length=kv_max_length(low_memory),
+        fast_matmul=fast_matmul_enabled(),
     )

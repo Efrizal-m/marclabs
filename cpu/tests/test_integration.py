@@ -79,7 +79,7 @@ BLANK_ENV = (
     "MAX_CHARS_PER_CHUNK", "QUALITY_RETRIES", "VOXCPM_TIMESTEPS", "VOXCPM_CFG", "VOXCPM_CLONE_MODE",
     "VOXCPM_DTYPE", "TORCH_NUM_THREADS", "TTS_HOST", "TTS_PORT", "MAX_QUEUE", "RESULT_TTL_HOURS",
     "MAX_REQUEST_MB", "TTS_MODE", "TTS_OUTPUT_DIR", "TTS_POLL_INTERVAL", "TTS_TIMEOUT", "TTS_MP3_BITRATE",
-    "TTS_TARGET_LUFS", "TTS_CROSSFADE_MS", "TTS_SERVER_URL",
+    "TTS_TARGET_LUFS", "TTS_CROSSFADE_MS", "TTS_SERVER_URL", "LOW_MEMORY", "LOW_MEMORY_SCOPE", "VOXCPM_MAX_LENGTH",
     "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY",
 )
 
@@ -228,7 +228,7 @@ class IntegrationBase(unittest.TestCase):
         self.assertGreater(meta["stats"]["rtf"], 0)
         used = meta["stats"]["voices_used"]
         self.assertTrue(set(voices) <= set(used), used)
-        self.assertTrue(meta["segments"])  # timeline untuk editing (README bagian 12: start_sec / end_sec)
+        self.assertTrue(meta["segments"])  # timeline untuk editing (README "Referensi API server": start_sec / end_sec)
         previous_end = 0.0
         for segment in meta["segments"]:
             self.assertLessEqual(previous_end - 0.001, segment["start_sec"])
@@ -347,7 +347,8 @@ class ClientServerIntegrationTest(IntegrationBase):
 
     def test_info_actions_and_server_health(self):
         app = self.start_server()
-        # README 12: semua route juga ada di bawah /v2/<id>/ (kode untuk endpoint RunPod cukup ganti base URL).
+        # README "Referensi API server": semua route juga ada di bawah /v2/<id>/ (kode untuk endpoint RunPod cukup
+        # ganti base URL).
         with mock.patch.dict(os.environ, {"TTS_SERVER_URL": f"{app.url}/v2/vps-01"}):
             code, out, err = self.client("--action", "list_voices")
         self.assertEqual(code, 0, err + out)
@@ -447,8 +448,8 @@ class ServerProcessRestartTest(IntegrationBase):
         for name in VOICES:
             write_voice(data / "voices", name)
         env_file, key = self.write_setup_env()
-        # Seperti README 16 ("Uji rantai server + client tanpa model"): engine palsu & DATA_DIR lewat env asli;
-        # host, port default, dan TTS_API_KEY dari .env.
+        # Seperti README "Update, pengujian, uninstall" ("Uji rantai server + client tanpa model"): engine palsu &
+        # DATA_DIR lewat env asli; host, port default, dan TTS_API_KEY dari .env.
         drop = set(BLANK_ENV) | {"TTS_API_KEY", "LOG_LEVEL"}
         env = {name: value for name, value in os.environ.items() if name not in drop}
         env.update(
@@ -498,6 +499,47 @@ class ServerProcessRestartTest(IntegrationBase):
         self.assertIn(ids[0], log_text)
         for word in SCRIPT_WORDS:
             self.assertNotIn(word, log_text)
+        self.assertNotIn("Traceback", log_text)
+
+    def test_low_memory_env_reaches_server_process(self):
+        # .env seperti buatan setup_vps.sh di VPS 6 GB (LOW_MEMORY=1): baris log start, /health, dan potongan
+        # default 120 karakter untuk job tanpa opsi (engine palsu; kuantisasi int8 hanya untuk model asli).
+        import script_parser
+
+        data = self.tmp / "data"
+        write_voice(data / "voices", "default")
+        env_file, key = self.write_setup_env()
+        template = env_file.read_text(encoding="utf-8")
+        self.assertRegex(template, r"(?m)^# LOW_MEMORY=0$")  # baris yang diganti setup_vps.sh
+        env_file.write_text(re.sub(r"(?m)^# LOW_MEMORY=0$", "LOW_MEMORY=1", template), encoding="utf-8")
+        drop = set(BLANK_ENV) | {"TTS_API_KEY", "LOG_LEVEL"}
+        env = {name: value for name, value in os.environ.items() if name not in drop}
+        env.update(TTS_ENGINE="fake", DATA_DIR=str(data), FAKE_CHUNK_DELAY="0", MEMORY_CHECK="0", TARGET_LUFS="off",
+                   LOG_LEVEL="INFO", PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
+        log_path = self.tmp / "server-hemat.log"
+        proc, url = self.spawn_server(env_file, env, log_path)
+        probe = client_local.ServerClient(url, key, max_retries=1)
+        self.wait_until(lambda: probe.health()["status"] == "ok", "engine fake siap")
+        self.assertIs(probe.health()["engine"]["info"]["low_memory"], True)
+
+        text = " ".join(f"Ini kalimat pendek nomor {n} untuk diuji." for n in range(1, 10))
+
+        def chunk_count(max_chars: int) -> int:
+            config = script_parser.ParserConfig(max_chars_per_chunk=max_chars)
+            return script_parser.parse_tagged_script(text, config).chunk_count
+
+        self.assertNotEqual(chunk_count(120), chunk_count(200))
+        job_id = probe.run({"input": {"script": text, "output_name": "hemat"}})["id"]
+        self.wait_until(lambda: probe.status(job_id)["status"] in ("COMPLETED", "FAILED"), "job selesai", timeout=60)
+        status = probe.status(job_id)
+        self.assertEqual(status["status"], "COMPLETED", status)
+        output = status["output"]
+        self.assertEqual(output["stats"]["chunks"], chunk_count(120), "potongan default 120 karakter")
+        self.assertIs(output["engine"]["low_memory"], True)
+        self.stop_process(proc)
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        self.assertIn("Mode hemat RAM aktif (LOW_MEMORY=1)", log_text)
+        self.assertIn("120 karakter", log_text)
         self.assertNotIn("Traceback", log_text)
 
 

@@ -45,6 +45,10 @@ except ImportError:  # pragma: no cover - Windows
 IS_LINUX = sys.platform.startswith("linux")
 SR = 48000
 _OLD_TTS_LOG_LEVEL = logging.NOTSET
+# Env mode hemat RAM dari shell pengembang tidak boleh mengubah hasil uji: dikosongkan selama modul ini berjalan.
+_LOW_MEMORY_ENV = mock.patch.dict(
+    os.environ, {"LOW_MEMORY": "", "LOW_MEMORY_SCOPE": "", "LOW_MEMORY_FAST_MATMUL": "", "VOXCPM_MAX_LENGTH": ""}
+)
 
 
 def setUpModule():
@@ -52,9 +56,11 @@ def setUpModule():
     tts_logger = logging.getLogger("tts")
     _OLD_TTS_LOG_LEVEL = tts_logger.level
     tts_logger.setLevel(logging.CRITICAL)
+    _LOW_MEMORY_ENV.start()
 
 
 def tearDownModule():
+    _LOW_MEMORY_ENV.stop()
     logging.getLogger("tts").setLevel(_OLD_TTS_LOG_LEVEL)
 
 
@@ -152,6 +158,11 @@ def make_fake_voxcpm() -> types.ModuleType:
             self.prompt_calls = []
             self.generate_calls = []
             self.failures = []
+            # Seperti VoxCPM2Model: cache KV statis berukuran config.json "max_length" (bawaan 8192).
+            length = int(config.get("max_length", 8192))
+            for name in ("base_lm", "residual_lm"):
+                cache = types.SimpleNamespace(max_length=length, current_length=0)
+                setattr(self, name, types.SimpleNamespace(kv_cache=cache))
 
         def build_prompt_cache(self, **kwargs):
             self.prompt_calls.append(kwargs)
@@ -160,7 +171,9 @@ def make_fake_voxcpm() -> types.ModuleType:
         def generate_with_prompt_cache(self, **kwargs):
             self.generate_calls.append(kwargs)
             if self.failures:
-                raise self.failures.pop(0)
+                failure = self.failures.pop(0)
+                # Callable = dipanggil dulu (mis. meniru fill_caches yang mengubah cache KV), lalu hasilnya di-raise.
+                raise failure() if callable(failure) else failure
             n = int(SR * max(0.6, len(kwargs["target_text"]) / 14.0))
             t = np.arange(n) / SR
             return (0.3 * np.sin(2 * np.pi * 180 * t)).astype(np.float32)[None, :], None, None
@@ -580,8 +593,12 @@ class VoxCPMEngineMockTest(unittest.TestCase):
         self.vox = make_fake_voxcpm()
         self.modules = mock.patch.dict(sys.modules, {"torch": self.torch, "voxcpm": self.vox})
         self.modules.start()
+        # Uji kernel int8 di proses terpisah (LOW_MEMORY + fast matmul) diganti hasil palsu: tanpa subprocess.
+        self.child_check = mock.patch.object(te, "int8_kernel_child_check", return_value=(True, "uji palsu"))
+        self.child_check_mock = self.child_check.start()
 
     def tearDown(self):
+        self.child_check.stop()
         te.release_engine_lock()
         self.modules.stop()
         te.STORAGE = self.old_storage
@@ -610,7 +627,9 @@ class VoxCPMEngineMockTest(unittest.TestCase):
         json.dumps(info)
         for key, value in (("engine", "voxcpm"), ("device", "cpu"), ("dtype", "bfloat16"), ("threads", 3),
                            ("model_source", "MODEL_DIR"), ("optimize", False), ("sample_rate", SR),
-                           ("torch_version", "0.0+fake"), ("model_dir", str(self.model_dir))):
+                           ("torch_version", "0.0+fake"), ("model_dir", str(self.model_dir)),
+                           ("low_memory", False), ("low_memory_scope", None), ("max_length", 8192),
+                           ("quantized_layers", 0), ("quantized_saved_bytes", 0), ("int8_matmul", None)):
             self.assertEqual(info[key], value, key)
         for key in ("ram_total_gb", "swap_total_gb", "cpu_model", "cpu_bf16_native", "load_sec", "warnings"):
             self.assertIn(key, info)
@@ -771,7 +790,19 @@ class VoxCPMEngineMockTest(unittest.TestCase):
         self.assertIsInstance(args[0], te.VoiceRegistry)
         self.assertEqual(args[0].voices_dir, te.STORAGE.voices_dir)
         self.assertEqual(kwargs, {"model_id": "org/model", "revision": "abc", "dtype": "float32", "threads": 2,
-                                  "memory_check": False, "lock_path": te.STORAGE.lock_path})
+                                  "memory_check": False, "lock_path": te.STORAGE.lock_path, "low_memory": False,
+                                  "low_memory_scope": "lm", "max_length": None, "fast_matmul": True})
+        low = {"TTS_ENGINE": "voxcpm", "LOW_MEMORY": "1", "LOW_MEMORY_SCOPE": "all", "VOXCPM_MAX_LENGTH": "",
+               "LOW_MEMORY_FAST_MATMUL": "0"}
+        with mock.patch.dict(os.environ, low), mock.patch.object(te, "VoxCPMEngine") as engine_cls:
+            te.create_engine_from_env()
+        kwargs = engine_cls.call_args[1]
+        selected = (kwargs["low_memory"], kwargs["low_memory_scope"], kwargs["max_length"], kwargs["fast_matmul"])
+        self.assertEqual(selected, (True, "all", 2048, False))
+        with mock.patch.dict(os.environ, {"TTS_ENGINE": "voxcpm", "LOW_MEMORY": "0", "VOXCPM_MAX_LENGTH": "4096"}), \
+                mock.patch.object(te, "VoxCPMEngine") as engine_cls:
+            te.create_engine_from_env()
+        self.assertEqual((engine_cls.call_args[1]["low_memory"], engine_cls.call_args[1]["max_length"]), (False, 4096))
         self.assertTrue(te.STORAGE.voices_dir.is_dir())
         self.assertTrue(te.STORAGE.tmp_dir.is_dir())
         with mock.patch.dict(os.environ, {"TTS_ENGINE": "", "VOXCPM_DTYPE": "", "MODEL_ID": "", "MODEL_REVISION": "",
@@ -782,6 +813,369 @@ class VoxCPMEngineMockTest(unittest.TestCase):
         self.assertEqual((kwargs["model_id"], kwargs["revision"], kwargs["dtype"], kwargs["memory_check"]),
                          (te.DEFAULT_MODEL_ID, te.DEFAULT_MODEL_REVISION, "auto", True))
         self.assertEqual(kwargs["threads"], te.usable_cpu_count())
+
+
+    # -- mode hemat RAM (LOW_MEMORY=1) & cache KV --------------------------------
+
+    def test_low_memory_quantizes_after_load_and_reports_info(self):
+        fake = make_fake_int8_quant()
+        with mock.patch.dict(sys.modules, {"int8_quant": fake}):
+            engine = self.make_engine(low_memory=True, low_memory_scope="all", max_length=2048, fast_matmul=False)
+        tts = self.vox.models[0].tts_model
+        self.assertEqual(len(fake.calls), 1)
+        call = fake.calls[0]
+        self.assertIs(call["model"], tts)
+        self.assertEqual((call["scope"], call["fast"]), ("all", False))
+        self.assertIs(call["release"], te.release_process_memory)
+        # config.json di folder symlink berisi max_length baru -> cache KV model mengikutinya.
+        loaded = Path(self.vox.calls[0][0])
+        self.assertEqual(loaded.parent, te.STORAGE.tmp_dir / "voxcpm-model")
+        self.assertIn("len2048", loaded.name)
+        config = json.loads((loaded / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual((config["max_length"], config["dtype"]), (2048, "bfloat16"))
+        self.assertEqual(tts.base_lm.kv_cache.max_length, 2048)
+        info = engine.info()
+        json.dumps(info)
+        # quantized_saved_gb dalam GiB seperti ram_total_gb (1.697.329.152 byte = 1,58 GiB, bukan 1,70 GB desimal).
+        for key, value in (("low_memory", True), ("low_memory_scope", "all"), ("max_length", 2048),
+                           ("quantized_layers", 252), ("quantized_saved_bytes", 1697329152),
+                           ("quantized_saved_gb", 1.58), ("int8_matmul", "fast")):
+            self.assertEqual(info[key], value, key)
+        self.child_check_mock.assert_not_called()  # LOW_MEMORY_FAST_MATMUL=0: kernel tidak diuji
+
+    def test_low_memory_runs_kernel_child_check_before_loading(self):
+        seen = []
+        self.child_check_mock.side_effect = lambda: seen.append(len(self.vox.calls)) or (True, "24 panggilan kernel")
+        fake = make_fake_int8_quant()
+        with mock.patch.dict(sys.modules, {"int8_quant": fake}):
+            engine = self.make_engine(low_memory=True)
+        self.assertEqual(seen, [0], "diuji sekali, sebelum VoxCPM.from_pretrained")
+        self.assertIsNone(fake.calls[0]["fast"], "lulus: kernel boleh dipakai (gerbang kedua di int8_quant)")
+        self.assertTrue(engine.fast_matmul)
+        te.release_engine_lock()
+        # Proses uji crash / timeout / gagal -> dequantisasi + peringatan; model tetap dimuat.
+        self.child_check_mock.side_effect = None
+        self.child_check_mock.return_value = (False, "proses uji mati karena sinyal SIGSEGV")
+        fake = make_fake_int8_quant()
+        with mock.patch.dict(sys.modules, {"int8_quant": fake}):
+            engine = self.make_engine(low_memory=True)
+        self.assertIs(fake.calls[0]["fast"], False)
+        self.assertFalse(engine.fast_matmul)
+        self.assertEqual(len(self.vox.calls), 2, "model tetap dimuat")
+        warnings = engine.info()["warnings"]
+        self.assertTrue(any("SIGSEGV" in w and "LOW_MEMORY_FAST_MATMUL=0" in w for w in warnings), warnings)
+        te.release_engine_lock()
+        self.child_check_mock.reset_mock()
+        self.make_engine()  # tanpa LOW_MEMORY: tidak diuji
+        self.child_check_mock.assert_not_called()
+
+    def test_low_memory_off_never_imports_int8_quant(self):
+        with mock.patch.dict(sys.modules, {"int8_quant": None}):  # import int8_quant akan gagal bila dipanggil
+            engine = self.make_engine()
+        self.assertFalse(engine.low_memory)
+        self.assertIsNone(engine.quant_stats)
+        self.assertEqual(self.vox.calls[0][0], str(self.model_dir), "tanpa max_length: folder model asli")
+
+    def test_low_memory_failures_are_clear_errors(self):
+        for error, needle in ((RuntimeError("bentuk aneh"), "LOW_MEMORY=0"), (MemoryError(), te.MEMORY_HINT)):
+            fake = make_fake_int8_quant(error=error)
+            with self.subTest(error=type(error).__name__), mock.patch.dict(sys.modules, {"int8_quant": fake}):
+                with self.assertRaises(te.TTSEngineError) as ctx:
+                    self.make_engine(low_memory=True)
+                self.assertIn("Kuantisasi int8 (LOW_MEMORY=1) gagal", str(ctx.exception))
+                self.assertIn(needle, str(ctx.exception))
+                self.assert_lock_free()
+        with mock.patch.dict(sys.modules, {"int8_quant": None}):
+            with self.assertRaises(te.TTSEngineError) as ctx:
+                self.make_engine(low_memory=True)
+        self.assertIn("int8_quant", str(ctx.exception))
+        self.assert_lock_free()
+        calls = len(self.vox.calls)
+        with self.assertRaises(te.TTSEngineError) as ctx:
+            self.make_engine(low_memory=True, low_memory_scope="semua")
+        self.assertIn("LOW_MEMORY_SCOPE", str(ctx.exception))
+        self.assertEqual(len(self.vox.calls), calls, "scope salah ditolak sebelum model dimuat")
+        self.assert_lock_free()
+
+    def test_low_memory_without_quantizable_layers_warns(self):
+        fake = make_fake_int8_quant(layers=0, before=0, after=0, missing=("residual_lm",))
+        with mock.patch.dict(sys.modules, {"int8_quant": fake}):
+            engine = self.make_engine(low_memory=True)
+        warnings = engine.info()["warnings"]
+        self.assertTrue(any("residual_lm" in w for w in warnings), warnings)
+        self.assertTrue(any("tidak ada layer" in w for w in warnings), warnings)
+        self.assertEqual(engine.info()["max_length"], 8192, "tanpa VOXCPM_MAX_LENGTH: ukuran cache dari model")
+
+    def test_kv_cache_full_is_clear_engine_error(self):
+        engine = self.make_engine(max_length=2048)
+        tts = self.vox.models[0].tts_model
+        voice = engine.registry.get("default")
+        options = te.SynthesisOptions()
+        tts.failures = [ValueError("KV cache is full")]
+        with self.assertRaises(te.TTSEngineError) as ctx:
+            engine.generate_chunk("Halo semuanya.", voice, options, None, "ref_continuation")
+        for needle in ("Cache KV model penuh", "VOXCPM_MAX_LENGTH=2048", "14 karakter", "max_chars_per_chunk"):
+            self.assertIn(needle, str(ctx.exception))
+        self.assertIsInstance(ctx.exception.__cause__, ValueError)
+        self.assertEqual(len(tts.generate_calls), 1, "error cache KV tidak diulang")
+        cache = tts.base_lm.kv_cache
+
+        def prompt_overflow(error=None):
+            """Seperti StaticKVCache.fill_caches: current_length diset ke panjang prompt SEBELUM salinan gagal."""
+
+            def fail():
+                cache.current_length = 2100
+                return error or RuntimeError(
+                    "The expanded size of the tensor (2048) must match the existing size (2100) at non-singleton "
+                    "dimension 2"
+                )
+
+            return fail
+
+        # Prompt (referensi + teks) lebih panjang dari cache -> TTSEngineError, lalu penghitungnya dinolkan.
+        tts.failures = [prompt_overflow()]
+        with self.assertLogs("tts.engine", "WARNING") as logs:
+            with self.assertRaises(te.TTSEngineError) as ctx:
+                engine.generate_chunk("Halo semuanya.", voice, options, None, "ref_continuation")
+        self.assertIn("Cache KV model penuh", str(ctx.exception))
+        self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+        self.assertTrue(any("must match the existing size" in line for line in logs.output), "error asli tetap di log")
+        self.assertLessEqual(cache.current_length, cache.max_length)
+        # Tanpa reset manual: RAM habis berikutnya tetap diulang sekali, error lain tetap utuh (tipe & pesan).
+        calls = len(tts.generate_calls)
+        tts.failures = [MemoryError()]
+        self.assertGreater(engine.generate_chunk("Halo semuanya.", voice, options, None, "ref_continuation").size, 0)
+        self.assertEqual(len(tts.generate_calls), calls + 2)
+        tts.failures = [prompt_overflow()]
+        with self.assertRaises(te.TTSEngineError):
+            engine.generate_chunk("Halo semuanya.", voice, options, None, "ref_continuation")
+        tts.failures = [RuntimeError("bentuk tensor salah")]
+        with self.assertRaises(RuntimeError) as other:
+            engine.generate_chunk("Halo semuanya.", voice, options, None, "ref_continuation")
+        self.assertNotIsInstance(other.exception, te.TTSEngineError)
+        self.assertEqual(str(other.exception), "bentuk tensor salah")
+        # RAM habis di percobaan yang sama dengan penghitung > max_length: dicek lebih dulu, jadi tetap diulang.
+        calls = len(tts.generate_calls)
+        tts.failures = [prompt_overflow(RuntimeError("DefaultCPUAllocator: can't allocate memory"))]
+        self.assertGreater(engine.generate_chunk("Halo semuanya.", voice, options, None, "ref_continuation").size, 0)
+        self.assertEqual(len(tts.generate_calls), calls + 2)
+        # Hanya RuntimeError (salinan fill_caches yang gagal) yang dihitung sebagai prompt > cache.
+        tts.failures = [prompt_overflow(OSError("Error opening 'default.wav': Format not recognised."))]
+        with self.assertRaises(OSError):
+            engine.generate_chunk("Halo semuanya.", voice, options, None, "ref_continuation")
+        # Lewat synthesize (pipeline -> error_type tts_engine_error); sisa penghitung di atas dinolkan dulu.
+        tts.failures = [ValueError("KV cache is full")]
+        with self.assertRaises(te.TTSEngineError):
+            engine.synthesize(parse_tagged_script("Halo semuanya.").segments, options)
+        self.assertEqual(cache.current_length, 0)
+
+    def test_stale_kv_counter_is_cleared_before_each_attempt(self):
+        # Sisa overflow yang tertinggal (current_length > max_length) dari job lain: dinolkan sebelum percobaan,
+        # jadi error berikutnya tidak dilaporkan sebagai "Cache KV model penuh" dan RAM habis tetap diulang.
+        engine = self.make_engine(max_length=2048)
+        tts = self.vox.models[0].tts_model
+        voice = engine.registry.get("default")
+        options = te.SynthesisOptions()
+        tts.base_lm.kv_cache.current_length = 2100
+        tts.failures = [MemoryError()]
+        self.assertGreater(engine.generate_chunk("Halo semuanya.", voice, options, None, "ref_continuation").size, 0)
+        self.assertEqual(len(tts.generate_calls), 2, "RAM habis diulang sekali")
+        self.assertEqual(tts.base_lm.kv_cache.current_length, 0)
+        tts.residual_lm.kv_cache.current_length = 4000
+        tts.failures = [RuntimeError("DefaultCPUAllocator: not enough memory"), RuntimeError("header audio rusak")]
+        with self.assertRaises(RuntimeError) as ctx:
+            engine.generate_chunk("Halo semuanya.", voice, options, None, "ref_continuation")
+        self.assertNotIsInstance(ctx.exception, te.TTSEngineError)
+        self.assertEqual(str(ctx.exception), "header audio rusak")
+        self.assertEqual(len(tts.generate_calls), 4)
+        self.assertEqual(tts.residual_lm.kv_cache.current_length, 0)
+
+
+def make_fake_int8_quant(layers=252, before=3_397_386_240, after=1_700_057_088, error=None, missing=()):
+    """Modul ``int8_quant`` palsu (tanpa torch): mencatat panggilan quantize_model dan mengembalikan statistik."""
+    module = types.ModuleType("int8_quant")
+    module.calls = []
+
+    class Stats:
+        def __init__(self, scope):
+            self.scope, self.layers, self.fast_layers = scope, layers, layers
+            self.bytes_before, self.bytes_after, self.bytes_saved = before, after, before - after
+            self.seconds, self.missing = 1.5, list(missing)
+            self.matmul = "fast" if layers else "fallback"
+
+        def to_dict(self):
+            return {"scope": self.scope, "layers": self.layers, "fast_layers": self.fast_layers,
+                    "matmul": self.matmul, "bytes_before": self.bytes_before, "bytes_after": self.bytes_after,
+                    "bytes_saved": self.bytes_saved, "missing": list(self.missing)}
+
+    def quantize_model(model, scope="lm", *, fast=None, release=None):
+        module.calls.append({"model": model, "scope": scope, "fast": fast, "release": release})
+        if error is not None:
+            raise error
+        return Stats(scope)
+
+    module.quantize_model = quantize_model
+    return module
+
+
+@unittest.skipUnless(HAVE_DEPS, "numpy/soundfile tidak tersedia")
+class LowMemoryHelpersTest(unittest.TestCase):
+    def test_env_flags_and_scope(self):
+        for raw, expected in (("", False), ("0", False), ("1", True), ("true", True), ("YES", True), ("on", True),
+                              ("off", False), ("abc", False)):
+            with self.subTest(LOW_MEMORY=raw), mock.patch.dict(os.environ, {"LOW_MEMORY": raw}):
+                self.assertIs(te.low_memory_enabled(), expected)
+        for raw, expected in (("", "lm"), ("lm", "lm"), ("ALL", "all"), (" all ", "all"), ("semua", "lm")):
+            with self.subTest(LOW_MEMORY_SCOPE=raw), mock.patch.dict(os.environ, {"LOW_MEMORY_SCOPE": raw}):
+                self.assertEqual(te.low_memory_scope(), expected)
+        for raw, expected in (("", True), ("1", True), ("0", False), ("off", False)):
+            with self.subTest(LOW_MEMORY_FAST_MATMUL=raw), mock.patch.dict(os.environ, {"LOW_MEMORY_FAST_MATMUL": raw}):
+                self.assertIs(te.fast_matmul_enabled(), expected)
+
+    def test_kv_max_length(self):
+        # Minimum 1024: di bawahnya prompt referensi 15 detik saja sudah tidak muat (nilai di luar rentang -> default).
+        cases = (
+            ("", "", None), ("0", "", None), ("1", "", 2048), ("0", "4096", 4096), ("1", "4096", 4096),
+            ("1", "abc", 2048), ("0", "abc", None), ("1", "100", 2048), ("0", "99999", None), ("1", "256", 2048),
+            ("0", "256", None), ("1", "1023", 2048), ("1", "1024", 1024), ("0", "1024", 1024),
+            ("0", "32768", 32768), ("1", "2048.5", 2048),
+        )
+        self.assertEqual(te.MAX_LENGTH_RANGE, (1024, 32768))
+        for low, raw, expected in cases:
+            with self.subTest(LOW_MEMORY=low, VOXCPM_MAX_LENGTH=raw), \
+                    mock.patch.dict(os.environ, {"LOW_MEMORY": low, "VOXCPM_MAX_LENGTH": raw}):
+                self.assertEqual(te.kv_max_length(), expected)
+        with mock.patch.dict(os.environ, {"LOW_MEMORY": "", "VOXCPM_MAX_LENGTH": ""}):
+            self.assertEqual(te.kv_max_length(True), te.LOW_MEMORY_MAX_LENGTH)
+        with mock.patch.dict(os.environ, {"LOW_MEMORY": "1", "VOXCPM_MAX_LENGTH": ""}):
+            self.assertIsNone(te.kv_max_length(False))
+
+    def test_prepare_model_dir_patches_max_length(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = write_model_dir(Path(tmp) / "snap")
+            work = Path(tmp) / "work"
+            out = te.prepare_model_dir(snap, "bfloat16", work, max_length=2048)
+            self.assertNotEqual(out, snap)
+            self.assertEqual(out.parent, work)
+            self.assertIn("len2048", out.name)
+            config = json.loads((out / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(config, {"dtype": "bfloat16", "architecture": "voxcpm2", "max_length": 2048})
+            self.assertTrue((out / "model.safetensors").is_symlink())
+            self.assertTrue(te.is_complete_model_dir(out))
+            self.assertEqual(te.prepare_model_dir(snap, "bf16", work, max_length=2048), out, "dipakai ulang")
+            both = te.prepare_model_dir(snap, "float32", work, max_length=2048)
+            self.assertNotIn(both, (out, snap))
+            config = json.loads((both / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual((config["dtype"], config["max_length"]), ("float32", 2048))
+            auto = te.prepare_model_dir(snap, "auto", work, max_length=4096)
+            config = json.loads((auto / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual((config["dtype"], config["max_length"]), ("bfloat16", 4096))
+            self.assertEqual(te.prepare_model_dir(snap, "auto", work), snap)
+            fp32 = te.prepare_model_dir(snap, "float32", work)
+            self.assertTrue(fp32.name.startswith("float32-"))
+            self.assertNotIn("len", fp32.name)
+            same = write_model_dir(Path(tmp) / "same")
+            (same / "config.json").write_text(json.dumps({"dtype": "bfloat16", "max_length": 2048}), encoding="utf-8")
+            self.assertEqual(te.prepare_model_dir(same, "bfloat16", work, max_length=2048), same, "sudah sesuai")
+
+    def test_check_memory_thresholds_in_low_memory_mode(self):
+        with mock.patch.dict(os.environ, {"MEMORY_CHECK": "", "MEMORY_REQUIRED_GB": ""}):
+            vps6 = meminfo_text(5.8, 5.3, 8.0)
+            self.assertEqual(te.check_memory(meminfo_text=vps6, low_memory=True), [])
+            warnings = te.check_memory(meminfo_text=vps6, low_memory=False)
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("RAM fisik hanya 5.8 GB", warnings[0])
+            self.assertIn("LOW_MEMORY=1", warnings[0])
+            with mock.patch.dict(os.environ, {"LOW_MEMORY": "1"}):
+                self.assertEqual(te.check_memory(meminfo_text=vps6), [])
+                self.assertEqual(te.required_memory_gb("bfloat16"), 11.5, "kebutuhan memuat tidak berubah")
+            warnings = te.check_memory(meminfo_text=meminfo_text(4.5, 4.0, 8.0), low_memory=True)
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("RAM fisik hanya 4.5 GB", warnings[0])
+            self.assertIn("walau mode hemat RAM", warnings[0])
+            with self.assertRaises(te.TTSEngineError) as ctx:
+                te.check_memory(meminfo_text=meminfo_text(5.8, 5.3, 2.0), low_memory=True)
+            message = str(ctx.exception)
+            self.assertIn("11.5 GB", message)
+            self.assertIn("swap tetap wajib", message)
+            self.assertNotIn("RAM fisik", message)
+            with self.assertRaises(te.TTSEngineError) as ctx:
+                te.check_memory(meminfo_text=meminfo_text(5.8, 5.3, 2.0), low_memory=False)
+            self.assertNotIn("swap tetap wajib", str(ctx.exception))
+
+    def test_fake_engine_reports_low_memory_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = te.FakeEngine(te.VoiceRegistry(tmp))
+            self.assertFalse(engine.info()["low_memory"])
+            with mock.patch.dict(os.environ, {"LOW_MEMORY": "1"}):
+                self.assertTrue(engine.info()["low_memory"])
+
+
+@unittest.skipUnless(HAVE_DEPS, "numpy/soundfile tidak tersedia")
+class Int8KernelChildCheckTest(unittest.TestCase):
+    """``int8_kernel_child_check`` dengan hasil subprocess palsu (tanpa torch): lulus, sinyal, timeout, keluaran
+    yang tidak dikenali."""
+
+    OK_LINE = ('INT8_SELFTEST {"ok": true, "fast": true, "calls": 24, "problems": [], "capability": "AVX512", '
+               '"seconds": 1.5}\n')
+
+    def run_check(self, outcome):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append((command, kwargs))
+            if isinstance(outcome, BaseException):
+                raise outcome
+            returncode, stdout, stderr = outcome
+            return subprocess.CompletedProcess(command, returncode, stdout, stderr)
+
+        with mock.patch.object(te.subprocess, "run", side_effect=fake_run):
+            result = te.int8_kernel_child_check()
+        self.assertEqual(len(calls), 1)
+        return result, calls[0]
+
+    def test_pass_runs_int8_quant_selftest_in_child(self):
+        (ok, detail), (command, kwargs) = self.run_check((0, "log lain\n" + self.OK_LINE, ""))
+        self.assertTrue(ok, detail)
+        self.assertIn("24 panggilan kernel", detail)
+        self.assertIn("AVX512", detail)
+        self.assertEqual(command[0], sys.executable)
+        self.assertEqual(Path(command[1]), Path(te.__file__).resolve().parent / "int8_quant.py")
+        self.assertEqual(command[2:], ["--selftest"])
+        self.assertEqual((kwargs["timeout"], te.INT8_SELFTEST_TIMEOUT_SEC), (120.0, 120.0))
+        self.assertTrue(kwargs["capture_output"])
+        # Jalur cepat memang tidak dipakai di CPU itu (mis. x86 tanpa AVX2): tidak ada yang bisa crash -> lulus.
+        skip = ('INT8_SELFTEST {"ok": true, "fast": false, "reason": "jalur cepat tidak dipakai: tidak tervektorisasi '
+                '(x86_64, kapabilitas DEFAULT)"}\n')
+        (ok, detail), _ = self.run_check((0, skip, ""))
+        self.assertTrue(ok)
+        self.assertIn("DEFAULT", detail)
+
+    def test_crash_timeout_and_bad_output_turn_fast_path_off(self):
+        for returncode, name in ((-11, "SIGSEGV"), (-4, "SIGILL"), (-6, "SIGABRT")):
+            (ok, detail), _ = self.run_check((returncode, "", ""))
+            self.assertFalse(ok)
+            self.assertIn(f"sinyal {name}", detail)
+        (ok, detail), _ = self.run_check(subprocess.TimeoutExpired(["python"], 120))
+        self.assertFalse(ok)
+        self.assertIn("120 detik", detail)
+        (ok, detail), _ = self.run_check(OSError("exec format error"))
+        self.assertFalse(ok)
+        self.assertIn("exec format error", detail)
+        bad_outputs = ("", "selesai\n", "INT8_SELFTEST {rusak\n", 'INT8_SELFTEST {"ok": "ya"}\n', "INT8_SELFTEST [1]\n")
+        for stdout in bad_outputs:
+            (ok, detail), _ = self.run_check((0, stdout, ""))
+            self.assertFalse(ok, stdout)
+            self.assertIn("tidak dikenali", detail)
+        bad = ('INT8_SELFTEST {"ok": false, "fast": true, "problems": ["N=256 K=2048 M=7 bfloat16 aligned: galat '
+               'relatif 0.9"]}\n')
+        (ok, detail), _ = self.run_check((1, bad, ""))
+        self.assertFalse(ok)
+        self.assertIn("exit 1", detail)
+        self.assertIn("galat relatif 0.9", detail)
+        (ok, detail), _ = self.run_check((1, "", "Traceback ...\nModuleNotFoundError: No module named 'torch'\n"))
+        self.assertFalse(ok)
+        self.assertIn("No module named 'torch'", detail)
 
 
 @unittest.skipUnless(HAVE_DEPS, "numpy/soundfile tidak tersedia")

@@ -11,6 +11,7 @@ Contoh:
     python tts_cli.py ep01.txt ep02.txt --out-dir hasil   # batch, model dimuat sekali
     python tts_cli.py naskah.txt --timesteps 8            # lebih cepat, kualitas sedikit turun
     python tts_cli.py naskah.txt --threads 4 --save-meta  # batasi thread CPU, simpan metadata
+    python tts_cli.py naskah.txt --low-memory             # mode hemat RAM (VPS RAM 6 GB; swap tetap wajib)
     python tts_cli.py naskah.txt --preview                # cek tag & normalisasi tanpa memuat model
     python tts_cli.py --action list_voices                # cek suara referensi di DATA_DIR/voices
 
@@ -94,6 +95,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--threads", type=int,
         help="Jumlah thread CPU untuk inferensi (TORCH_NUM_THREADS; default semua CPU yang bisa dipakai)",
     )
+    parser.add_argument(
+        "--low-memory", action="store_true",
+        help="Mode hemat RAM untuk VPS RAM 6 GB (sama dengan LOW_MEMORY=1): bobot LM int8, cache KV 2048, "
+        "potongan teks default 120 karakter. Swap tetap wajib saat memuat model",
+    )
     parser.add_argument("--lexicon", help="File JSON leksikon pelafalan tambahan (di atas DATA_DIR/lexicon.json)")
     parser.add_argument("--inline-voices", help="Folder berisi <nama>.wav + <nama>.txt untuk dipakai langsung")
     parser.add_argument("--option", action="append", metavar="KEY=VALUE", help="Opsi lanjutan (VALUE JSON), bisa berulang")
@@ -127,6 +133,21 @@ def _apply_threads(threads: int | None) -> None:
             f"PERINGATAN: --threads {threads} melebihi jumlah CPU ({cpus}); biasanya justru lebih lambat.",
             file=sys.stderr,
         )
+
+
+def _apply_low_memory(enabled: bool) -> None:
+    """--low-memory -> LOW_MEMORY=1 (menimpa .env/env) SEBELUM engine dibuat & opsi job divalidasi."""
+    if enabled:
+        os.environ["LOW_MEMORY"] = "1"
+
+
+def _preview_max_chars() -> int:
+    """Default panjang potongan untuk --preview, sama dengan saat file diproses (LOW_MEMORY, MAX_CHARS_PER_CHUNK)."""
+    try:
+        import pipeline
+    except Exception:  # noqa: BLE001 - preview tetap jalan dengan default 200
+        return 200
+    return pipeline.default_max_chars_per_chunk()
 
 
 def _load_pipeline(verbose: bool) -> Any:
@@ -222,6 +243,20 @@ def _print_engine_ready(state: dict) -> None:
     print(" | ".join(parts), flush=True)
     if info.get("cpu_model"):
         print(f"   CPU: {info['cpu_model']}" + (" (bf16 native)" if info.get("cpu_bf16_native") else ""))
+    if info.get("low_memory"):
+        details = []
+        layers = cl._as_number(info.get("quantized_layers"))
+        if layers:
+            saved = cl._as_number(info.get("quantized_saved_gb"))
+            details.append(
+                f"{int(layers)} layer int8 ({info.get('low_memory_scope') or 'lm'})"
+                + (f", hemat {saved:.2f} GB" if saved is not None else "")
+            )
+        if info.get("max_length"):
+            details.append(f"cache KV {info['max_length']}")
+        if info.get("int8_matmul"):
+            details.append(f"matmul {info['int8_matmul']}")
+        print("   Mode hemat RAM aktif" + (": " + ", ".join(details) if details else ""))
     # Peringatan saat memuat (RAM kecil, dtype) sudah tampil sebagai log WARNING dari engine; tidak diulang.
 
 
@@ -352,9 +387,10 @@ def _print_file_summary(saved: Path, output: dict, wall_sec: float) -> None:
     print(
         f"   audio {_seconds(audio_sec)} | proses {_seconds(wall_sec)} | RTF {rtf} | puncak RAM {peak_text} MB"
     )
+    dtype = str(engine.get("dtype", "?")) + (" + int8 (hemat RAM)" if engine.get("low_memory") else "")
     print(
         f"   {output.get('bitrate')} | {size_mb:.2f} MB | {stats.get('chunks', '?')} chunk | "
-        f"{engine.get('threads', '?')} thread | {engine.get('dtype', '?')}"
+        f"{engine.get('threads', '?')} thread | {dtype}"
     )
     for warning in output.get("warnings") or []:
         print(f"   ! {warning}")
@@ -432,6 +468,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cl.load_env_files(args.env_file)
         _apply_threads(args.threads)
+        _apply_low_memory(args.low_memory)
         paths = [Path(p) for p in args.files]
         if args.output and len(paths) != 1:
             raise cl.UsageError("--output hanya bisa dipakai dengan tepat 1 file input.")
@@ -439,7 +476,9 @@ def main(argv: list[str] | None = None) -> int:
             if not paths:
                 raise cl.UsageError("--preview butuh minimal 1 file naskah.")
             lexicon, known = _preview_context()
-            return cl.run_preview(paths, args, base_lexicon=lexicon, known_emotions=known)
+            return cl.run_preview(
+                paths, args, base_lexicon=lexicon, known_emotions=known, default_max_chars=_preview_max_chars()
+            )
         if not paths and not args.action:
             parser.print_help()
             return 2

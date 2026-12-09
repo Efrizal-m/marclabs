@@ -30,7 +30,7 @@ Host yang bukan loopback (halaman web lain / DNS rebinding) ditolak 403. Log tid
 atau naskah (hanya panjangnya).
 
 Env server: TTS_HOST (127.0.0.1), TTS_PORT (8000), TTS_API_KEY, MAX_QUEUE (20), RESULT_TTL_HOURS (72),
-MAX_REQUEST_MB (64), LOG_LEVEL, plus env pipeline/engine (DATA_DIR, TTS_ENGINE, TORCH_NUM_THREADS, ...).
+MAX_REQUEST_MB (64), LOG_LEVEL, plus env pipeline/engine (DATA_DIR, TTS_ENGINE, TORCH_NUM_THREADS, LOW_MEMORY, ...).
 File ``.env`` di folder ini dimuat otomatis (atau ``--env-file``) tanpa menimpa env yang sudah ada.
 """
 
@@ -2105,6 +2105,11 @@ def main(argv: list[str] | None = None) -> int:
         app.url, "aktif (Bearer)" if config.api_key else "mati (hanya loopback)", storage.data_dir,
         config.max_queue, config.result_ttl_sec / 3600.0,
     )
+    if tts_engine.low_memory_enabled():
+        logger.info(
+            "Mode hemat RAM aktif (LOW_MEMORY=1): bobot %s int8, cache KV %s, potongan teks default %d karakter.",
+            tts_engine.low_memory_scope(), tts_engine.kv_max_length(True), pipeline.default_max_chars_per_chunk(),
+        )
     try:
         while not stop_event.wait(1.0):
             pass

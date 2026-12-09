@@ -82,7 +82,8 @@ class PipelineFakeEngineTest(unittest.TestCase):
             "FAKE_CHUNK_DELAY": "", "FAKE_FAIL_ON": "", "FAKE_SAMPLE_RATE": "", "MAX_OUTPUT_MB": "",
             "MAX_SCRIPT_CHARS": "", "TTS_DEFAULT_EMOTION": "", "MP3_BITRATE": "", "TARGET_LUFS": "",
             "CROSSFADE_MS": "", "MAX_CHARS_PER_CHUNK": "", "QUALITY_RETRIES": "", "VOXCPM_TIMESTEPS": "",
-            "VOXCPM_CFG": "", "VOXCPM_CLONE_MODE": "",
+            "VOXCPM_CFG": "", "VOXCPM_CLONE_MODE": "", "LOW_MEMORY": "", "LOW_MEMORY_SCOPE": "",
+            "VOXCPM_MAX_LENGTH": "",
         })
         cls._env.start()
         import pipeline
@@ -248,6 +249,31 @@ class PipelineFakeEngineTest(unittest.TestCase):
                 self.assertEqual(validate({"script": "Halo."})["options"]["max_output_mb"], expected)
         outcome = self.run_tts({"script": "Halo semuanya.", "options": {"max_output_mb": 1000}})
         self.assertTrue(outcome.ok, outcome.output)
+
+    def test_low_memory_chunk_default(self):
+        validate, p = self.p.validate_job_input, self.p
+
+        def chars(env, options=None):
+            with mock.patch.dict(os.environ, env):
+                job = {"script": "Halo.", **({"options": options} if options else {})}
+                return validate(job)["options"]["max_chars_per_chunk"], p.default_max_chars_per_chunk()
+
+        self.assertEqual(chars({"LOW_MEMORY": "", "MAX_CHARS_PER_CHUNK": ""}), (200, 200))
+        self.assertEqual(chars({"LOW_MEMORY": "1", "MAX_CHARS_PER_CHUNK": ""}), (120, 120))
+        self.assertEqual(chars({"LOW_MEMORY": "1", "MAX_CHARS_PER_CHUNK": "150"}), (150, 150), "env eksplisit menang")
+        self.assertEqual(chars({"LOW_MEMORY": "1", "MAX_CHARS_PER_CHUNK": "abc"}), (120, 120))
+        self.assertEqual(chars({"LOW_MEMORY": "1", "MAX_CHARS_PER_CHUNK": "9999"}), (120, 120))
+        self.assertEqual(chars({"LOW_MEMORY": "0", "MAX_CHARS_PER_CHUNK": ""}), (200, 200))
+        self.assertEqual(chars({"LOW_MEMORY": "1"}, {"max_chars_per_chunk": 300})[0], 300, "opsi job tetap menang")
+        script = ("Ini kalimat yang cukup panjang untuk dipotong menjadi beberapa bagian kecil, " * 6).strip()
+        counts = {}
+        for low in ("0", "1"):
+            with mock.patch.dict(os.environ, {"LOW_MEMORY": low, "MAX_CHARS_PER_CHUNK": ""}):
+                counts[low] = p.precheck_job(validate({"script": script}))["chunks"]
+        self.assertGreater(counts["1"], counts["0"])
+        outcome = self.run_tts({"script": "Halo semuanya."})
+        self.assertIn("low_memory", outcome.output["engine"])
+        self.assertFalse(outcome.output["engine"]["low_memory"])
 
     def test_missing_default_voice(self):
         empty = self.data / "kosong"

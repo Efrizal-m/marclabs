@@ -858,6 +858,40 @@ class ClientTest(unittest.TestCase):
         self.assertIn("lima belas ribu rupiah", out)
         self.assertEqual(self.mock.requests, [])
 
+    @unittest.skipUnless(HAVE_PARSER, "script_parser tidak tersedia")
+    def test_preview_chunk_length_follows_server_env_rule(self):
+        # Sama dengan server (pipeline.default_max_chars_per_chunk): MAX_CHARS_PER_CHUNK (60-600), lalu 120 bila
+        # LOW_MEMORY aktif, lalu 200. Laptop: client dan server berbagi .env, jadi pratinjau = hasil server.
+        import script_parser
+
+        text = " ".join(f"Ini kalimat pendek nomor {n} untuk diuji." for n in range(1, 10))
+        script = self.write("hemat.txt", text)
+
+        def expected(max_chars: int) -> int:
+            config = script_parser.ParserConfig(max_chars_per_chunk=max_chars)
+            return script_parser.parse_tagged_script(text, config).chunk_count
+
+        def preview_chunks(*extra: str, **env: str) -> int:
+            with mock.patch.dict(os.environ, {"LOW_MEMORY": "", "MAX_CHARS_PER_CHUNK": "", **env}):
+                code, out, err = self.run_main(str(script), "--preview", *extra)
+            self.assertEqual(code, 0, err)
+            return int(re.search(r"Total: \d+ segmen, (\d+) chunk", out).group(1))
+
+        self.assertNotEqual(expected(120), expected(200), "teks uji harus membedakan 120 dan 200")
+        self.assertEqual(preview_chunks(), expected(200))
+        self.assertEqual(preview_chunks(LOW_MEMORY="1"), expected(120))
+        self.assertEqual(preview_chunks(LOW_MEMORY="yes", MAX_CHARS_PER_CHUNK="150"), expected(150))
+        self.assertEqual(preview_chunks(LOW_MEMORY="1", MAX_CHARS_PER_CHUNK="abc"), expected(120))
+        self.assertEqual(preview_chunks("--option", "max_chars_per_chunk=200", LOW_MEMORY="1"), expected(200))
+        self.assertEqual(self.mock.requests, [])
+        for env, value in (({}, 200), ({"LOW_MEMORY": "on"}, 120), ({"LOW_MEMORY": "0"}, 200),
+                           ({"LOW_MEMORY": "1", "MAX_CHARS_PER_CHUNK": "100.7"}, 100),
+                           ({"MAX_CHARS_PER_CHUNK": "59"}, 200), ({"MAX_CHARS_PER_CHUNK": "601"}, 200),
+                           ({"LOW_MEMORY": "1", "MAX_CHARS_PER_CHUNK": "inf"}, 120)):
+            values = {"LOW_MEMORY": "", "MAX_CHARS_PER_CHUNK": "", **env}
+            with self.subTest(env=env), mock.patch.dict(os.environ, values):
+                self.assertEqual(cl.preview_max_chars(), value)
+
 
 if __name__ == "__main__":
     unittest.main()
