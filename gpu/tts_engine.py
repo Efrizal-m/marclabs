@@ -5,6 +5,8 @@ Isi modul:
   cache Hugging Face, cache torch.compile, folder suara, dan leksikon ke Network Volume
   ``/runpod-volume`` (fallback otomatis ke ``/tmp/runpod-volume`` saat uji lokal).
 - ``VoiceRegistry``: membaca pasangan ``<nama>.wav`` + ``<nama>.txt`` di folder suara.
+- ``VoiceCatalog``: katalog pembicara dari ``<folder suara>/catalog.json`` (satu subfolder per pembicara,
+  dipilih dengan ``voice_id``). Tanpa ``catalog.json`` -> mode lama: satu pembicara di folder datar.
 - ``VoxCPMEngine``: memuat model SEKALI (warm loading), memakai prompt cache per suara agar audio
   referensi tidak di-encode ulang untuk setiap chunk, bf16, ``torch.inference_mode()``, torch.compile
   opsional dengan fallback otomatis ke mode eager.
@@ -38,7 +40,8 @@ import numpy as np
 import soundfile as sf
 
 import audio_utils
-from script_parser import Segment, canonical_emotion, normalize_text_id
+import voice_catalog
+from script_parser import Segment, canonical_emotion, canonical_speaker, normalize_text_id
 
 logger = logging.getLogger("tts.engine")
 
@@ -54,6 +57,7 @@ __all__ = [
     "TTSEngineError",
     "VoiceNotFoundError",
     "InvalidVoiceError",
+    "VoiceCatalogError",
     "JobCancelledError",
     "is_fatal_cuda_error",
     "VOICE_NAME_RE",
@@ -63,6 +67,9 @@ __all__ = [
     "format_prompt_text",
     "load_voice_profile",
     "VoiceRegistry",
+    "VoiceCatalog",
+    "SpeakerVoice",
+    "CATALOG_FILENAME",
     "decode_inline_voices",
     "SynthesisOptions",
     "SynthesisResult",
@@ -206,6 +213,10 @@ class VoiceNotFoundError(TTSEngineError):
 
 class InvalidVoiceError(TTSEngineError):
     """File/payload suara referensi tidak valid."""
+
+
+class VoiceCatalogError(TTSEngineError):
+    """``catalog.json`` ada tetapi tidak valid; TTS ditolak sampai file diperbaiki."""
 
 
 class JobCancelledError(TTSEngineError):
@@ -416,6 +427,199 @@ class VoiceRegistry:
 
     def get(self, name: str) -> VoiceProfile | None:
         return self.scan().get(canonical_emotion(name))
+
+
+# ---------------------------------------------------------------------------
+# Katalog pembicara (voice_id)
+# ---------------------------------------------------------------------------
+
+CATALOG_FILENAME = voice_catalog.CATALOG_FILENAME
+SPEAKER_KEY_RE = voice_catalog.SPEAKER_ID_RE  # id pembicara yang diterima (kapitalisasi dipertahankan)
+_MAX_CATALOG_BYTES = voice_catalog.MAX_CATALOG_BYTES
+LEGACY_SPEAKER_ID = "default"
+
+
+@dataclass
+class SpeakerVoice:
+    """Satu pembicara di katalog: id (mis. "kPqRzXaB"), nama (mis. "efrizal1"), dan registry gaya suaranya."""
+
+    id: str
+    name: str
+    label: str | None
+    is_default: bool
+    registry: VoiceRegistry
+    legacy: bool = False
+
+    def to_dict(self, *, include_styles: bool = True) -> dict:
+        data: dict[str, Any] = {
+            "id": self.id,
+            "name": self.name,
+            "label": self.label,
+            "default": self.is_default,
+            "folder": str(self.registry.voices_dir),
+        }
+        if include_styles:
+            data["styles"] = sorted(self.registry.scan())
+            data["warnings"] = self.registry.scan_warnings
+        return data
+
+
+class VoiceCatalog:
+    """Katalog pembicara dari ``<folder suara>/catalog.json``.
+
+    Format (voice_id dibuat dengan ``python voice_catalog.py add ...``: 8 huruf acak besar+kecil)::
+
+        {"default": "kPqRzXaB",
+         "voices": [{"id": "kPqRzXaB", "name": "efrizal1", "label": "Efrizal"},
+                    {"id": "TmWzLcQe", "name": "fandi2", "folder": "fandi2"}]}
+
+    id disimpan dengan kapitalisasi aslinya; pencocokan id dan nama tidak peduli kapitalisasi.
+
+    ``folder`` (opsional, default = ``name``) adalah subfolder berisi ``default.wav`` + ``default.txt``,
+    ``santai.*``, dst. File dibaca ulang otomatis bila berubah (tanda mtime + ukuran). Tanpa file ini katalog
+    berada di mode lama: satu pembicara ``default`` yang memakai folder suara datar seperti sebelumnya.
+    Entri yang rusak dilewati dengan peringatan; file yang tidak bisa dibaca, bukan JSON, tanpa entri valid,
+    atau ``default`` yang tidak cocok membuat katalog error (``VoiceCatalogError``) agar suara orang yang salah
+    tidak dipakai diam-diam.
+    """
+
+    def __init__(self, base_registry: VoiceRegistry) -> None:
+        self._base = base_registry
+        self._path = base_registry.voices_dir / CATALOG_FILENAME
+        self._signature: tuple | None = None
+        self._speakers: list[SpeakerVoice] = []
+        self._by_key: dict[str, SpeakerVoice] = {}
+        self._default: SpeakerVoice | None = None
+        self._warnings: list[str] = []
+        self._error: str | None = None
+        self._registries: dict[str, VoiceRegistry] = {}
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def _current_signature(self) -> tuple:
+        try:
+            stat = self._path.stat()
+        except FileNotFoundError:
+            return ("__missing__",)
+        except OSError as exc:
+            return ("__error__", str(exc))
+        return (stat.st_mtime_ns, stat.st_size)
+
+    def load(self, force: bool = False) -> None:
+        """Muat ulang bila file berubah. Raise ``VoiceCatalogError`` bila katalog tidak valid."""
+        signature = self._current_signature()
+        if force or signature != self._signature:
+            self._reload(signature)
+        if self._error is not None:
+            raise VoiceCatalogError(self._error)
+
+    def _registry_for(self, folder: str) -> VoiceRegistry:
+        registry = self._registries.get(folder)
+        if registry is None:
+            registry = VoiceRegistry(self._base.voices_dir / folder)
+            self._registries[folder] = registry
+        return registry
+
+    def _reload(self, signature: tuple) -> None:
+        self._signature = signature
+        self._error = None
+        self._warnings = []
+        if signature == ("__missing__",):
+            legacy = SpeakerVoice(
+                id=LEGACY_SPEAKER_ID, name=LEGACY_SPEAKER_ID, label=None, is_default=True,
+                registry=self._base, legacy=True,
+            )
+            self._speakers, self._by_key, self._default = [legacy], {LEGACY_SPEAKER_ID: legacy}, legacy
+            return
+        try:
+            if signature[0] == "__error__":
+                raise OSError(signature[1])
+            raw = self._path.read_bytes()
+            if len(raw) > _MAX_CATALOG_BYTES:
+                raise ValueError(f"ukuran file melebihi {_MAX_CATALOG_BYTES // 1024} KB")
+            data = json.loads(raw.decode("utf-8-sig"))
+            speakers, by_key, default, warnings = self._parse(data)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            self._speakers, self._by_key, self._default = [], {}, None
+            self._error = (
+                f"Katalog suara {self._path} tidak valid: {exc}. Perbaiki file ini "
+                "(cek dengan: python voice_catalog.py check catalog.json)."
+            )
+            logger.error("%s", self._error)
+            return
+        self._speakers, self._by_key, self._default, self._warnings = speakers, by_key, default, warnings
+        logger.info(
+            "Katalog suara: %s (default %s)",
+            ", ".join(f"{sp.id}={sp.name}" for sp in speakers), default.id,
+        )
+        for message in warnings:
+            logger.warning("Katalog suara: %s", message)
+
+    def _parse(self, data: Any) -> tuple[list[SpeakerVoice], dict[str, SpeakerVoice], SpeakerVoice, list[str]]:
+        """Validasi lewat ``voice_catalog.parse_catalog`` (aturan yang sama dengan CLI), lalu pasang registry."""
+        entries, default_entry, warnings = voice_catalog.parse_catalog(data)
+        speakers: list[SpeakerVoice] = []
+        by_key: dict[str, SpeakerVoice] = {}
+        default: SpeakerVoice | None = None
+        for entry in entries:
+            speaker = SpeakerVoice(
+                id=entry.id, name=entry.name, label=entry.label, is_default=entry.is_default,
+                registry=self._registry_for(entry.folder),
+            )
+            speakers.append(speaker)
+            by_key[entry.id.lower()] = speaker
+            by_key[entry.name] = speaker
+            if entry is default_entry:
+                default = speaker
+        assert default is not None
+        return speakers, by_key, default, warnings
+
+    @property
+    def error(self) -> str | None:
+        """Pesan error katalog terkini (tanpa raise); None bila valid atau mode lama."""
+        try:
+            self.load()
+        except VoiceCatalogError as exc:
+            return str(exc)
+        return None
+
+    @property
+    def warnings(self) -> list[str]:
+        return list(self._warnings)
+
+    def is_legacy(self) -> bool:
+        self.load()
+        return bool(self._speakers) and self._speakers[0].legacy
+
+    def speakers(self) -> list[SpeakerVoice]:
+        self.load()
+        return list(self._speakers)
+
+    def default_speaker(self) -> SpeakerVoice:
+        self.load()
+        assert self._default is not None
+        return self._default
+
+    def available(self) -> str:
+        return ", ".join(f"{sp.id} ({sp.name})" for sp in self._speakers) or "(kosong)"
+
+    def resolve(self, value: Any) -> SpeakerVoice:
+        """id atau nama pembicara (teks/angka, tanpa peduli kapitalisasi) -> ``SpeakerVoice``; None -> default."""
+        self.load()
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return self.default_speaker()
+        key = canonical_speaker(value)
+        found = self._by_key.get(key.lower())
+        if found is not None:
+            return found
+        if self.is_legacy():
+            raise VoiceNotFoundError(
+                f"Pembicara '{key}' tidak dikenal: katalog suara ({self._path}) belum ada, jadi hanya suara "
+                "bawaan yang tersedia. Hapus 'voice_id'/tag [suara: ...] atau buat catalog.json."
+            )
+        raise VoiceNotFoundError(f"Pembicara '{key}' tidak ada di katalog suara. Tersedia: {self.available()}.")
 
 
 def _guess_audio_ext(data: bytes) -> str:
@@ -677,11 +881,16 @@ class BaseTTSEngine:
 
     def __init__(self, registry: VoiceRegistry) -> None:
         self._registry = registry
+        self._catalog = VoiceCatalog(registry)
         self._load_warnings: list[str] = []
 
     @property
     def registry(self) -> VoiceRegistry:
         return self._registry
+
+    @property
+    def catalog(self) -> VoiceCatalog:
+        return self._catalog
 
     @property
     def sample_rate(self) -> int:
@@ -702,9 +911,11 @@ class BaseTTSEngine:
         default_emotion: str = "default",
         *,
         voices: dict[str, VoiceProfile] | None = None,
+        registry: VoiceRegistry | None = None,
     ) -> tuple[VoiceProfile, str | None]:
-        """Pilih suara untuk emosi; fallback ke ``default_emotion`` lalu 'default'."""
-        catalog = voices if voices is not None else self._registry.scan()
+        """Pilih suara untuk emosi; fallback ke ``default_emotion`` lalu 'default' (di registry yang sama)."""
+        registry = registry if registry is not None else self._registry
+        catalog = voices if voices is not None else registry.scan()
 
         def lookup(name: str) -> VoiceProfile | None:
             if overrides and name in overrides:
@@ -721,7 +932,7 @@ class BaseTTSEngine:
             if voice is not None:
                 return voice, f"Suara '{name}' tidak ditemukan, memakai '{voice.name}'."
         raise VoiceNotFoundError(
-            f"Suara referensi '{fallbacks[0]}' tidak ditemukan di {self._registry.voices_dir}. "
+            f"Suara referensi '{fallbacks[0]}' tidak ditemukan di {registry.voices_dir}. "
             f"Upload {fallbacks[0]}.wav + {fallbacks[0]}.txt (rekaman 5-15 detik + transkrip persis) "
             "ke folder tersebut, atau kirim lewat 'voices_inline'."
         )
@@ -787,14 +998,18 @@ class BaseTTSEngine:
         default_emotion: str = "default",
         progress: ProgressCallback | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        speakers: dict[str | None, SpeakerVoice] | None = None,
     ) -> SynthesisResult:
         """Sintesis seluruh naskah menjadi satu waveform mono float32.
 
         ``should_cancel`` dicek sebelum setiap chunk; bila True -> JobCancelledError (GPU berhenti cepat).
+        ``speakers`` memetakan ``Segment.speaker`` (None = pembicara job) ke ``SpeakerVoice``; tanpa itu semua
+        segmen memakai registry engine (mode lama). ``voice_overrides`` hanya berlaku untuk pembicara job.
         """
         sr = int(self.sample_rate)
         crossfade_sec = max(0.0, float(options.crossfade_ms)) / 1000.0
-        catalog = self._registry.scan()
+        job_speaker = speakers.get(None) if speakers is not None else None
+        scans: dict[int, dict[str, VoiceProfile]] = {}
         warnings: list[str] = []
 
         def warn(message: str | None) -> None:
@@ -806,6 +1021,7 @@ class BaseTTSEngine:
         piece_kind: list[str] = []
         piece_seg: list[int] = []
         seg_voice: list[str | None] = []
+        seg_speaker: list[SpeakerVoice | None] = []
         seg_gen: list[float] = []
         modes: dict[str, tuple[str, str | None]] = {}
         done = 0
@@ -820,9 +1036,26 @@ class BaseTTSEngine:
 
         for position, seg in enumerate(segments):
             voice_name: str | None = None
+            speaker: SpeakerVoice | None = None
             gen_sec = 0.0
             if seg.text and seg.chunks:
-                voice, message = self.resolve_voice(seg.emotion, voice_overrides, default_emotion, voices=catalog)
+                if speakers is None:
+                    registry, overrides = self._registry, voice_overrides
+                else:
+                    speaker = speakers.get(seg.speaker)
+                    if speaker is None:
+                        raise VoiceNotFoundError(f"Pembicara '{seg.speaker}' tidak dikenal.")
+                    registry = speaker.registry
+                    same = job_speaker is None or speaker.id == job_speaker.id
+                    overrides = voice_overrides if same else None
+                key = id(registry)
+                if key not in scans:
+                    scans[key] = registry.scan()
+                voice, message = self.resolve_voice(
+                    seg.emotion, overrides, default_emotion, voices=scans[key], registry=registry
+                )
+                if message and speaker is not None and not speaker.legacy:
+                    message = f"Pembicara {speaker.name}: {message}"
                 warn(message)
                 if voice.source == "inline":
                     for voice_warning in voice.warnings:
@@ -854,6 +1087,7 @@ class BaseTTSEngine:
             if seg.pause_after > 0:
                 add_silence(seg.pause_after, position)
             seg_voice.append(voice_name)
+            seg_speaker.append(speaker)
             seg_gen.append(gen_sec)
 
         if not pieces:
@@ -882,19 +1116,22 @@ class BaseTTSEngine:
             if indexes:
                 last_piece = indexes[-1]
                 cursor = starts[last_piece] + int(pieces[last_piece].shape[0])
-            timeline.append(
-                {
-                    "index": seg.index,
-                    "emotion": seg.emotion,
-                    "voice": seg_voice[position],
-                    "text": seg.text,
-                    "start_sec": round(start / sr, 3),
-                    "end_sec": round(end / sr, 3),
-                    "pause_after": round(float(seg.pause_after), 3),
-                    "chunks": len(seg.chunks),
-                    "gen_sec": round(seg_gen[position], 3),
-                }
-            )
+            entry = {
+                "index": seg.index,
+                "emotion": seg.emotion,
+                "voice": seg_voice[position],
+                "text": seg.text,
+                "start_sec": round(start / sr, 3),
+                "end_sec": round(end / sr, 3),
+                "pause_after": round(float(seg.pause_after), 3),
+                "chunks": len(seg.chunks),
+                "gen_sec": round(seg_gen[position], 3),
+            }
+            if speakers is not None:
+                who = seg_speaker[position]
+                entry["speaker"] = who.name if who is not None else None
+                entry["voice_id"] = who.id if who is not None else None
+            timeline.append(entry)
 
         speech_sec = sum(int(p.shape[0]) for p, k in zip(pieces, piece_kind) if k == "speech") / sr
         silence_sec = sum(int(p.shape[0]) for p, k in zip(pieces, piece_kind) if k == "silence") / sr
@@ -910,6 +1147,8 @@ class BaseTTSEngine:
             "rtf": round(gen_total / speech_sec, 4) if speech_sec > 0 else None,
             "voices_used": sorted({name for name in seg_voice if name}),
         }
+        if speakers is not None:
+            stats["speakers_used"] = sorted({sp.name for sp in seg_speaker if sp is not None})
         return SynthesisResult(audio=audio, sample_rate=sr, timeline=timeline, warnings=warnings, stats=stats)
 
     def info(self) -> dict:

@@ -77,7 +77,7 @@ _GPU_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name
 ACTIONS = ("tts", "warmup", "list_voices", "health")
 BITRATES = ("48k", "64k", "96k", "128k", "160k", "192k")
 OUTPUT_SAMPLE_RATES = (24000, 44100, 48000)
-_TOP_LEVEL_KEYS = ("action", "script", "text", "segments", "output_name", "voices_inline", "options")
+_TOP_LEVEL_KEYS = ("action", "script", "text", "segments", "output_name", "voices_inline", "options", "voice_id")
 _MAX_WARNINGS = 100
 _JSON_HEADROOM = 4096
 
@@ -105,6 +105,12 @@ def init_engine() -> None:
             ENGINE.registry.scan()
         except Exception:  # noqa: BLE001 - registri suara tidak boleh menggagalkan startup
             logger.exception("Gagal memindai folder suara.")
+        try:
+            ENGINE.catalog.load()
+        except tts_engine.VoiceCatalogError:
+            pass  # sudah dicatat di log; job TTS akan menjawab voice_catalog_error sampai file diperbaiki
+        except Exception:  # noqa: BLE001
+            logger.exception("Gagal memuat katalog suara.")
     except Exception as exc:  # noqa: BLE001
         ENGINE = None
         ENGINE_ERROR = f"{type(exc).__name__}: {exc}"
@@ -267,6 +273,19 @@ def _sanitize_output_name(value: Any) -> str:
     return name or "tts-output"
 
 
+def _normalize_voice_id(value: Any) -> str | None:
+    """``voice_id`` (id atau nama pembicara) -> teks tanpa spasi di tepi, kapitalisasi dipertahankan (pencocokan
+    ke katalog tidak peduli kapitalisasi); kosong/None -> None (pembicara default katalog)."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise InputError("'voice_id' harus berupa id atau nama pembicara (mis. \"kPqRzXaB\" atau \"efrizal1\").")
+    key = script_parser.canonical_speaker(value)
+    if not tts_engine.SPEAKER_KEY_RE.fullmatch(key):
+        raise InputError(f"'voice_id' tidak valid ({value!r}); pakai huruf, angka, '-' atau '_' (maks. 64).")
+    return key
+
+
 def validate_job_input(raw: Any) -> dict[str, Any]:
     """Validasi & normalisasi ``job["input"]``. Raise InputError dengan pesan yang jelas."""
     if raw is None:
@@ -298,6 +317,7 @@ def validate_job_input(raw: Any) -> dict[str, Any]:
                 raise InputError("'segments' harus berupa list yang tidak kosong.")
             request["segments"] = segments
     request["output_name"] = _sanitize_output_name(raw.get("output_name"))
+    request["voice_id"] = _normalize_voice_id(raw.get("voice_id"))
     voices_inline = raw.get("voices_inline")
     if voices_inline is not None and not isinstance(voices_inline, dict):
         raise InputError("'voices_inline' harus berupa objek {nama: {audio_base64, text}}.")
@@ -396,6 +416,8 @@ def _handle_tts(
     engine = get_engine()
     cold_start = JOBS_HANDLED == 0
     JOBS_HANDLED += 1
+    catalog = engine.catalog
+    job_speaker = catalog.resolve(request["voice_id"])
     tmp_dir = tempfile.mkdtemp(prefix="tts-job-")
     try:
         overrides = tts_engine.decode_inline_voices(request["voices_inline"], tmp_dir)
@@ -410,7 +432,9 @@ def _handle_tts(
         lexicon.update(opts["lexicon"])
 
         default_emotion = opts["default_emotion"]
-        known = set(engine.available_voice_names()) | set(overrides) | set(script_parser.DEFAULT_EMOTIONS)
+        known = set(overrides) | set(script_parser.DEFAULT_EMOTIONS)
+        for speaker in catalog.speakers():
+            known |= speaker.registry.names()
         config = script_parser.ParserConfig(
             default_emotion=default_emotion,
             known_emotions=known,
@@ -429,6 +453,10 @@ def _handle_tts(
             parsed = script_parser.parse_segments(request["segments"], config)
         parse_sec = time.perf_counter() - t_parse
         warnings.extend(parsed.warnings)
+        # Semua pembicara dari tag [suara: ...] harus ada di katalog SEBELUM GPU dipakai.
+        speakers: dict[str | None, tts_engine.SpeakerVoice] = {None: job_speaker}
+        for tag_speaker in parsed.speakers:
+            speakers[tag_speaker] = catalog.resolve(tag_speaker)
 
         max_chars = int(_env_number("MAX_SCRIPT_CHARS", 20000, 100, 1_000_000, int))
         if parsed.total_chars > max_chars:
@@ -463,6 +491,7 @@ def _handle_tts(
             default_emotion=default_emotion,
             progress=_make_progress(job),
             should_cancel=should_cancel,
+            speakers=speakers,
         )
         tts_sec = time.perf_counter() - t_tts
         warnings.extend(result.warnings)
@@ -484,6 +513,8 @@ def _handle_tts(
         response: dict[str, Any] = {
             "status": "success",
             "output_name": request["output_name"],
+            "voice_id": job_speaker.id,
+            "voice_name": job_speaker.name,
             "audio_format": "mp3",
             "mime_type": "audio/mpeg",
             "bitrate": opts["mp3_bitrate"],
@@ -554,20 +585,58 @@ def _handle_tts(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _handle_info_action(action: str) -> dict[str, Any]:
+def _catalog_summary(engine: tts_engine.BaseTTSEngine) -> tuple[dict[str, Any], tts_engine.SpeakerVoice | None]:
+    """Ringkasan katalog pembicara untuk list_voices/health (tidak pernah raise karena katalog rusak)."""
+    catalog = engine.catalog
+    error = catalog.error
+    if error is not None:
+        return {
+            "mode": "error",
+            "path": str(catalog.path),
+            "default_voice_id": None,
+            "speakers": [],
+            "warnings": [],
+            "error": error,
+        }, None
+    default = catalog.default_speaker()
+    return {
+        "mode": "legacy" if catalog.is_legacy() else "catalog",
+        "path": str(catalog.path),
+        "default_voice_id": default.id,
+        "speakers": [speaker.to_dict() for speaker in catalog.speakers()],
+        "warnings": catalog.warnings,
+        "error": None,
+    }, default
+
+
+def _handle_info_action(action: str, voice_id: str | None = None) -> dict[str, Any]:
     engine = get_engine()
-    voices = engine.registry.scan()
+    summary, default = _catalog_summary(engine)
     if action == "list_voices":
+        selected = engine.catalog.resolve(voice_id) if voice_id is not None else default
+        registry = selected.registry if selected is not None else None
+        voices = registry.scan() if registry is not None else {}
         return _json_safe(
             {
                 "status": "ok",
-                "voices_dir": str(engine.registry.voices_dir),
+                "voice_id": selected.id if selected is not None else None,
+                "voice_name": selected.name if selected is not None else None,
+                "voices_dir": str(registry.voices_dir if registry is not None else engine.registry.voices_dir),
                 "voices": [profile.to_dict() for profile in voices.values()],
-                "warnings": engine.registry.scan_warnings,
+                "warnings": registry.scan_warnings if registry is not None else [],
+                "default_voice_id": summary["default_voice_id"],
+                "catalog_mode": summary["mode"],
+                "catalog": summary["speakers"],
+                "catalog_warnings": summary["warnings"],
+                "catalog_error": summary["error"],
             }
         )
+    registry = default.registry if default is not None else engine.registry
+    voices = registry.scan()
     message = "Model sudah dimuat dan siap dipakai." if action == "warmup" else "Worker sehat."
-    if "default" not in voices:
+    if summary["error"]:
+        message += " PERHATIAN: katalog suara (catalog.json) tidak valid; job TTS ditolak sampai diperbaiki."
+    elif "default" not in voices:
         message += " PERHATIAN: suara 'default' belum ada di folder suara."
     return _json_safe(
         {
@@ -576,7 +645,16 @@ def _handle_info_action(action: str) -> dict[str, Any]:
             "engine": engine.info(),
             "engine_load_sec": round(ENGINE_LOAD_SEC, 2) if ENGINE_LOAD_SEC is not None else None,
             "voices": sorted(voices),
-            "voice_warnings": engine.registry.scan_warnings,
+            "voice_warnings": registry.scan_warnings,
+            "catalog": {
+                "mode": summary["mode"],
+                "default_voice_id": summary["default_voice_id"],
+                "speakers": [
+                    {"id": sp["id"], "name": sp["name"], "styles": sp["styles"]} for sp in summary["speakers"]
+                ],
+                "warnings": summary["warnings"],
+                "error": summary["error"],
+            },
             "storage": tts_engine.STORAGE.to_dict(),
             "jobs_handled": JOBS_HANDLED,
         }
@@ -596,9 +674,11 @@ def handle_job(job: dict, cancel_event: threading.Event | None = None) -> dict[s
         request = validate_job_input(job.get("input"))
         if request["action"] == "tts":
             return _handle_tts(job, request, started, should_cancel)
-        return _handle_info_action(request["action"])
+        return _handle_info_action(request["action"], request.get("voice_id"))
     except (InputError, script_parser.ScriptParseError, tts_engine.InvalidVoiceError) as exc:
         return _error(str(exc), "invalid_input")
+    except tts_engine.VoiceCatalogError as exc:
+        return _error(str(exc), "voice_catalog_error")
     except tts_engine.VoiceNotFoundError as exc:
         return _error(str(exc), "voice_not_found")
     except tts_engine.JobCancelledError as exc:

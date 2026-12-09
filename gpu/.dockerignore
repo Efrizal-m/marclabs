@@ -1,5 +1,5 @@
 # Build context minimal: Dockerfile hanya menyalin requirements.txt, test_input.json,
-# dan 4 modul Python worker. Semua yang lain tidak perlu ikut dikirim ke Docker.
+# dan 5 modul Python worker. Semua yang lain tidak perlu ikut dikirim ke Docker.
 .git
 .gitignore
 .dockerignore

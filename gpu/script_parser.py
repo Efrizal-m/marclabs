@@ -12,11 +12,16 @@ Dua format input:
    - Tag emosi ``[santai]``, ``[semangat]``, ``[serius]``, ``[pelan]``, ``[default]`` (+ alias),
      bentuk ``[emosi: santai]``, dan tag penutup ``[/santai]`` / ``[/]`` (kembali ke default).
    - Tag jeda ``[jeda 0.5s]``, ``[jeda 2 detik]``, ``[jeda 500ms]``, ``[jeda sebentar]``, ``[jeda]``.
+   - Tag pembicara ``[suara: fandi2]`` / ``[suara: kPqRzXaB]`` (nama atau voice_id; alias ``voice``,
+     ``voice_id``, ``pembicara``, ``speaker``; wajib memakai ``:`` atau ``=``) mengganti pembicara untuk teks
+     sesudahnya; ``[/suara]`` kembali ke pembicara job. Parser hanya mencatat nilainya apa adanya
+     (``Segment.speaker``); pencocokan ke katalog suara (tanpa peduli kapitalisasi) dilakukan pemanggil.
+     Gaya/emosi tidak berubah saat pembicara berganti.
    - Tag lain (mis. ``[B-roll: ...]``) dibuang dengan peringatan.
    - Baris kosong (pergantian paragraf) = jeda implisit ``paragraph_pause``.
    - Pergantian emosi tanpa tag jeda di akhir kalimat otomatis diberi jeda kalimat.
 
-2. Segmen terstruktur: list ``{"text", "emotion", "pause_after"}``.
+2. Segmen terstruktur: list ``{"text", "emotion", "pause_after", "speaker"}`` (``speaker`` opsional).
 
 Hasilnya ``ParseResult`` berisi ``Segment`` yang teksnya sudah dinormalisasi dan dipecah
 menjadi ``Chunk`` pendek (default <= 200 karakter) agar inferensi VoxCPM2 stabil.
@@ -44,6 +49,7 @@ __all__ = [
     "ParseResult",
     "ParserConfig",
     "canonical_emotion",
+    "canonical_speaker",
     "parse_tagged_script",
     "parse_segments",
     "normalize_text_id",
@@ -111,9 +117,11 @@ class Segment:
     raw_text: str
     pause_after: float
     chunks: list[Chunk] = field(default_factory=list)
+    # Pembicara dari tag ``[suara: ...]`` (kapitalisasi asli); None = pembicara job.
+    speaker: str | None = None
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "index": self.index,
             "emotion": self.emotion,
             "text": self.text,
@@ -121,6 +129,9 @@ class Segment:
             "pause_after": round(self.pause_after, 3),
             "chunks": [chunk.to_dict() for chunk in self.chunks],
         }
+        if self.speaker is not None:
+            data["speaker"] = self.speaker
+        return data
 
 
 @dataclass
@@ -146,14 +157,27 @@ class ParseResult:
     def chunk_count(self) -> int:
         return sum(len(seg.chunks) for seg in self.segments)
 
+    @property
+    def speakers(self) -> list[str]:
+        """Pembicara dari tag ``[suara: ...]`` pada segmen yang bersuara (unik, urutan kemunculan)."""
+        seen: list[str] = []
+        for seg in self.segments:
+            if seg.text and seg.speaker is not None and seg.speaker not in seen:
+                seen.append(seg.speaker)
+        return seen
+
     def to_dict(self) -> dict:
-        return {
+        data = {
             "segments": [seg.to_dict() for seg in self.segments],
             "warnings": list(self.warnings),
             "total_chars": self.total_chars,
             "total_pause": round(self.total_pause, 3),
             "chunk_count": self.chunk_count,
         }
+        speakers = self.speakers
+        if speakers:
+            data["speakers"] = speakers
+        return data
 
 
 @dataclass
@@ -1004,6 +1028,11 @@ _KEYED_EMOTION_RE = re.compile(
     r"^(?:emosi|emotion|gaya|mood|nada|tone|style)\s*(?:[:=]\s*|\s+)([A-Za-z0-9_-]+)$", re.IGNORECASE
 )
 _WORD_TAG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+# Tag pembicara wajib memakai ':' atau '=' agar frasa seperti "[suara pelan]" tidak dianggap nama pembicara.
+_SPEAKER_KEYS = r"(?:suara|voice|voice[_-]?id|pembicara|speaker)"
+_SPEAKER_TAG_RE = re.compile(r"^" + _SPEAKER_KEYS + r"\s*[:=]\s*([A-Za-z0-9_-]{1,64})$", re.IGNORECASE)
+_SPEAKER_CLOSE_RE = re.compile(r"^/\s*" + _SPEAKER_KEYS + r"$", re.IGNORECASE)
+_SPEAKER_VALUE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _PARAGRAPH_RE = re.compile(r"\n[ \t\r\f\v]*\n\s*")
 # Kata di akhir potongan yang menandakan kalimat masih berlanjut setelah jeda.
 _CONTINUATION_WORDS = frozenset({
@@ -1022,6 +1051,12 @@ def canonical_emotion(name: str) -> str:
     return EMOTION_ALIASES.get(key, key)
 
 
+def canonical_speaker(value: Any) -> str:
+    """Id/nama pembicara sebagai teks tanpa spasi di tepi; kapitalisasi DIPERTAHANKAN karena voice_id
+    berupa huruf besar+kecil (mis. "kPqRzXaB"). Pencocokan ke katalog memakai ``.lower()`` di pemanggil."""
+    return str(value).strip()
+
+
 def _add_warning(warnings: list[str], message: str) -> None:
     if message not in warnings:
         warnings.append(message)
@@ -1037,6 +1072,7 @@ class _RawSegment:
     emotion: str
     pause_after: float
     explicit_pause: bool = False
+    speaker: str | None = None
 
 
 class _Builder:
@@ -1048,6 +1084,7 @@ class _Builder:
         self.segments: list[_RawSegment] = []
         self.buffer: list[str] = []
         self.emotion = canonical_emotion(config.default_emotion) or "default"
+        self.speaker: str | None = None
 
     def buffer_has_text(self) -> bool:
         return _has_speakable("".join(self.buffer))
@@ -1060,11 +1097,15 @@ class _Builder:
         raw = "".join(self.buffer)
         self.buffer = []
         if _has_speakable(raw):
-            self.segments.append(_RawSegment(raw, self.emotion, 0.0))
+            self.segments.append(_RawSegment(raw, self.emotion, 0.0, speaker=self.speaker))
 
     def set_emotion(self, emotion: str) -> None:
         self.flush()
         self.emotion = emotion
+
+    def set_speaker(self, speaker: str | None) -> None:
+        self.flush()
+        self.speaker = speaker
 
     def add_pause(self, seconds: float) -> None:
         self.flush()
@@ -1072,7 +1113,7 @@ class _Builder:
             self.segments[-1].pause_after += seconds
             self.segments[-1].explicit_pause = True
         else:
-            self.segments.append(_RawSegment("", self.emotion, seconds, True))
+            self.segments.append(_RawSegment("", self.emotion, seconds, True, speaker=self.speaker))
 
     def mark_explicit(self) -> None:
         if self.segments:
@@ -1117,6 +1158,13 @@ def _apply_tag(builder: _Builder, tag: str, inner: str) -> None:
             elif unit in _MINUTE_UNITS:
                 seconds *= 60.0
         builder.add_pause(builder.clamp_pause(seconds, tag))
+        return
+    if _SPEAKER_CLOSE_RE.match(content):
+        builder.set_speaker(None)
+        return
+    speaker = _SPEAKER_TAG_RE.match(content)
+    if speaker:
+        builder.set_speaker(canonical_speaker(speaker.group(1)))
         return
     if _CLOSE_TAG_RE.match(content):
         builder.set_emotion(canonical_emotion(builder.config.default_emotion) or "default")
@@ -1191,6 +1239,7 @@ class _Item:
     emotion: str
     pause_after: float
     explicit: bool
+    speaker: str | None = None
 
 
 def _finalize(raw_segments: list[_RawSegment], config: ParserConfig, warnings: list[str]) -> list[Segment]:
@@ -1199,7 +1248,7 @@ def _finalize(raw_segments: list[_RawSegment], config: ParserConfig, warnings: l
         if raw.raw_text and _has_speakable(raw.raw_text):
             text = normalize_text_id(raw.raw_text, config.lexicon) if config.normalize else _safety_clean(raw.raw_text)
             if _has_speakable(text):
-                items.append(_Item(text, raw.raw_text, raw.emotion, raw.pause_after, raw.explicit_pause))
+                items.append(_Item(text, raw.raw_text, raw.emotion, raw.pause_after, raw.explicit_pause, raw.speaker))
                 continue
             _add_warning(warnings, f"Teks tidak bisa diucapkan dan dilewati: '{_shorten(raw.raw_text)}'")
         # segmen hening (atau teks yang hilang setelah normalisasi): gabungkan jedanya
@@ -1207,7 +1256,7 @@ def _finalize(raw_segments: list[_RawSegment], config: ParserConfig, warnings: l
             items[-1].pause_after += raw.pause_after
             items[-1].explicit = items[-1].explicit or raw.explicit_pause
         elif raw.pause_after > 0:
-            items.append(_Item("", "", raw.emotion, raw.pause_after, True))
+            items.append(_Item("", "", raw.emotion, raw.pause_after, True, raw.speaker))
 
     speakable_idx = [i for i, item in enumerate(items) if item.text]
     if not speakable_idx:
@@ -1241,6 +1290,7 @@ def _finalize(raw_segments: list[_RawSegment], config: ParserConfig, warnings: l
                 raw_text=_collapse_ws(item.raw_text),
                 pause_after=round(max(0.0, float(item.pause_after)), 6),
                 chunks=chunks,
+                speaker=item.speaker,
             )
         )
     return segments
@@ -1260,10 +1310,11 @@ def parse_tagged_script(script: str, config: ParserConfig | None = None) -> Pars
 
 
 _PAUSE_KEYS = ("pause_after", "jeda", "pause", "jeda_setelah")
+_SPEAKER_KEYS_SEGMENT = ("speaker", "suara", "voice_id", "pembicara")
 
 
 def parse_segments(items: list[dict], config: ParserConfig | None = None) -> ParseResult:
-    """Parse input terstruktur ``[{"text", "emotion", "pause_after"}, ...]``."""
+    """Parse input terstruktur ``[{"text", "emotion", "pause_after", "speaker"}, ...]``."""
     config = config or ParserConfig()
     if not isinstance(items, list) or not items:
         raise ScriptParseError("'segments' harus berupa list yang tidak kosong.")
@@ -1295,6 +1346,20 @@ def parse_segments(items: list[dict], config: ParserConfig | None = None) -> Par
                 )
                 emotion = default_emotion
 
+        speaker: str | None = None
+        for key in _SPEAKER_KEYS_SEGMENT:
+            value = item.get(key)
+            if value is None or (isinstance(value, str) and not value.strip()):
+                continue
+            if isinstance(value, bool) or not isinstance(value, (str, int)):
+                raise ScriptParseError(f"Segmen #{number}: '{key}' harus berupa id atau nama pembicara.")
+            speaker = canonical_speaker(value)
+            if not _SPEAKER_VALUE_RE.match(speaker):
+                raise ScriptParseError(
+                    f"Segmen #{number}: '{key}' tidak valid ({value!r}); pakai huruf, angka, '_' atau '-'."
+                )
+            break
+
         pause = 0.0
         pause_given = False
         for key in _PAUSE_KEYS:
@@ -1309,6 +1374,7 @@ def parse_segments(items: list[dict], config: ParserConfig | None = None) -> Par
                 break
 
         builder.set_emotion(emotion)
+        builder.set_speaker(speaker)
         count_before = len(builder.segments)
         _feed_tagged(builder, text.strip())
         builder.flush()
@@ -1320,6 +1386,7 @@ def parse_segments(items: list[dict], config: ParserConfig | None = None) -> Par
         elif not produced and not _has_speakable(text):
             _add_warning(warnings, f"Segmen #{number} kosong dan dilewati.")
         builder.emotion = default_emotion
+        builder.speaker = None
 
     segments = _finalize(builder.segments, config, warnings)
     return ParseResult(segments=segments, warnings=warnings)
@@ -1357,8 +1424,9 @@ def format_preview(result: ParseResult) -> str:
         if not seg.text:
             lines.append(f"[{seg.index:02d}] (hening) jeda {seg.pause_after:.2f} s")
             continue
+        who = f" suara={seg.speaker}" if seg.speaker is not None else ""
         lines.append(
-            f"[{seg.index:02d}] emosi={seg.emotion} | {len(seg.chunks)} chunk | jeda setelah {seg.pause_after:.2f} s"
+            f"[{seg.index:02d}] emosi={seg.emotion}{who} | {len(seg.chunks)} chunk | jeda setelah {seg.pause_after:.2f} s"
         )
         lines.append(f"     asli : {_shorten(seg.raw_text, 160)}")
         for number, chunk in enumerate(seg.chunks, start=1):

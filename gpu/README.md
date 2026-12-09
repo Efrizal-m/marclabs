@@ -87,6 +87,7 @@ marclabs/
 ├── handler.py               # entrypoint RunPod: validasi, orkestrasi, MP3, base64, error handling
 ├── tts_engine.py            # wrapper VoxCPM2, cache /runpod-volume, voice registry, perakitan audio
 ├── script_parser.py         # parser tag emosi/jeda + normalisasi teks Indonesia + chunking
+├── voice_catalog.py         # katalog pembicara: generator voice_id, validasi, CLI (stdlib saja)
 ├── audio_utils.py           # trim, crossfade, loudnorm 2-pass, encode MP3 (ffmpeg)
 ├── client_local.py          # client Windows (stdlib saja): /run + polling atau /runsync -> .mp3
 ├── .env.example             # contoh konfigurasi client (+ referensi env worker)
@@ -97,7 +98,9 @@ marclabs/
 │   └── segments_contoh.json # contoh input segmen terstruktur
 ├── voices/                  # template transkrip + panduan rekaman (rekaman .wav TIDAK di repo)
 │   ├── README.md
-│   └── default.txt  santai.txt  semangat.txt  serius.txt  pelan.txt
+│   ├── catalog.example.json # contoh katalog pembicara (voice_id dari generator)
+│   ├── default.txt  santai.txt  semangat.txt  serius.txt  pelan.txt   # set keuangan
+│   └── topik/codivox/  topik/menggebu/   # set per topik, nama file sama (5 gaya)
 └── tests/                   # unit test (parser, audio, engine palsu, handler, client)
 ```
 
@@ -115,7 +118,7 @@ marclabs/
 
 Ikuti **[voices/README.md](voices/README.md)**. Ringkasnya:
 
-1. Rekam 5 klip (5–15 detik, ideal 8–12 detik) dengan membacakan teks template di `voices/*.txt`
+1. Rekam 5 klip pendek (±7–8 detik; batas aman 5–15 detik) dengan membacakan teks template di `voices/*.txt`
    sesuai gayanya: `default`, `santai`, `semangat`, `serius`, `pelan`. **`default` wajib ada.**
 2. Konversi ke WAV mono 48 kHz 16-bit dengan ffmpeg.
 3. Siapkan folder lokal, misalnya `D:\vo\voices-final\` berisi `default.wav` + `default.txt`,
@@ -327,6 +330,8 @@ Exit code: 0 = semua sukses, 1 = ada yang gagal, 2 = salah pemakaian, 130 = diba
 | Baris kosong (ganti paragraf) | Jeda otomatis 0,6 s |
 | Ganti emosi di akhir kalimat tanpa tag jeda | Jeda kalimat otomatis 0,3 s (pakai `[jeda 0s]` bila ingin tanpa jeda) |
 | Tag nama suara kustom, mis. `[marah]` | Bila `marah.wav` + `marah.txt` ada di volume |
+| `[suara: fandi2]` `[suara: TmWzLcQe]` (nama atau voice_id; alias `voice`, `voice_id`, `pembicara`, `speaker`; wajib `:` atau `=`) | Ganti **pembicara** untuk teks berikutnya (lihat [12.4](#124-katalog-suara-beberapa-pembicara)). Gaya yang aktif tetap berlaku |
+| `[/suara]` | Kembali ke pembicara job (`voice_id` atau default katalog) |
 | Tag lain (`[B-roll: ...]`, `[musik masuk]`) | Dibuang, dicatat di `warnings` |
 
 Bila jeda diletakkan di tengah kalimat (mis. `Harganya cuma [jeda 1s] 50 ribu!`), potongan sebelum jeda
@@ -346,7 +351,67 @@ setelah jeda (huruf kecil, angka, mata uang, akronim seperti GPU) atau kata peng
 }
 ```
 
-`emosi` dan `jeda` diterima sebagai alias. Teks di dalam segmen juga boleh berisi tag.
+`emosi` dan `jeda` diterima sebagai alias. Teks di dalam segmen juga boleh berisi tag. Tiap segmen boleh
+memilih pembicara dengan `"speaker"` (alias `"suara"`, `"voice_id"`, `"pembicara"`), mis.
+`{"text": "Hai!", "speaker": "TmWzLcQe"}`.
+
+### 12.4 Katalog suara (beberapa pembicara)
+
+Satu volume bisa berisi beberapa pembicara. Daftarnya ada di `/runpod-volume/voices/catalog.json`, satu
+subfolder per pembicara berisi gaya-gaya miliknya:
+
+```
+/runpod-volume/voices/
+├── catalog.json
+├── efrizal1/   default.wav + default.txt, santai.*, semangat.*, serius.*, pelan.*
+└── fandi2/     default.wav + default.txt (gaya lain opsional)
+```
+
+```json
+{
+  "default": "kPqRzXaB",
+  "voices": [
+    {"id": "kPqRzXaB", "name": "efrizal1", "label": "Efrizal"},
+    {"id": "TmWzLcQe", "name": "fandi2", "label": "Fandi"}
+  ]
+}
+```
+
+- **voice_id dibuat generator**, bukan diketik sendiri: 8 huruf acak campuran besar dan kecil (contoh di
+  atas hanya ilustrasi). Kapitalisasi disimpan apa adanya, tetapi pencocokan id dan nama **tidak peduli
+  kapitalisasi** (`kpqrzxab` = `kPqRzXaB`), dan generator menjamin id baru tidak bentrok dengan id atau nama
+  lain. Kelola katalog dengan [voice_catalog.py](voice_catalog.py) (stdlib, bisa di Windows):
+
+  ```bash
+  python voice_catalog.py add voices/catalog.json --name fandi2 --label Fandi   # id dibuat otomatis
+  python voice_catalog.py regen-id voices/catalog.json --name efrizal1         # ganti id seorang pembicara (*)
+  python voice_catalog.py check voices/catalog.json --voices-dir voices        # validasi seperti worker
+  python voice_catalog.py new-id                                               # cetak id baru saja
+  ```
+
+  (*) Begitu `catalog.json` hasil `regen-id` di-upload, **id lama langsung tidak berlaku** (job dengan id lama
+  gagal `voice_not_found`; job yang memakai nama tetap jalan). Setelah upload `add` maupun `regen-id`, panggil
+  `refresh_voices` sekali dari Claude agar server MCP memakai id terbaru.
+
+- `name` (huruf, angka, `-`, `_`; ditampilkan huruf kecil) dan `id` harus unik tanpa peduli kapitalisasi. Worker
+  tetap menerima id tulisan tangan (huruf, angka, `-`, `_`), tetapi `check` menandainya "bukan format generator".
+  `folder` opsional; default sama dengan `name` persis seperti ditulis (nama folder di volume peka kapitalisasi). `default` = id atau nama pembicara bila `voice_id` tidak diisi
+  (kosong = entri pertama).
+- Pilih pembicara seluruh job dengan field `"voice_id": "TmWzLcQe"` (atau nama `"fandi2"`), atau ganti di
+  tengah naskah dengan `[suara: fandi2]` ... `[/suara]`. Tanpa keduanya dipakai pembicara default.
+- Gaya yang belum direkam untuk seorang pembicara memakai `default.wav` **milik pembicara itu**, tidak
+  pernah suara orang lain. Pembicara yang tidak ada di katalog membuat job gagal `voice_not_found`.
+- Menambah pembicara: rekam minimal `default.wav` + `default.txt` (idealnya kelima gaya), upload ke
+  `voices/<nama>/`, unduh `catalog.json`, jalankan `voice_catalog.py add`, lalu upload kembali. Worker membaca
+  ulang file itu otomatis; tidak perlu build ulang image. Contoh: [voices/catalog.example.json](voices/catalog.example.json).
+- `catalog.json` yang rusak (bukan JSON, tanpa entri valid, `default` tidak cocok) membuat **semua** job TTS
+  gagal `voice_catalog_error` sampai diperbaiki, supaya tidak diam-diam memakai suara orang yang salah. Entri
+  tunggal yang tidak valid hanya dilewati dengan peringatan. Cek setelah mengubah: `--action list_voices`.
+- Tanpa `catalog.json` worker memakai mode lama: satu pembicara dari file datar `voices/<gaya>.wav`, dan
+  `voice_id` selain `default` ditolak. File datar itu diabaikan begitu `catalog.json` ada.
+
+Dari client: `python client_local.py naskah.txt --voice-id TmWzLcQe` (atau env `TTS_VOICE_ID`), dan
+`python client_local.py --action list_voices --voice-id fandi2` untuk melihat gaya milik satu pembicara.
 
 ### 12.3 Normalisasi otomatis (Bahasa Indonesia)
 
@@ -400,7 +465,8 @@ Base URL: `https://api.runpod.ai/v2/<ENDPOINT_ID>`, header `Authorization: Beare
     "action": "tts",                    // tts (default) | warmup | list_voices | health
     "script": "[semangat] ... [jeda 1.2s] [serius] ...",   // ATAU "segments": [...]
     "output_name": "video-01",
-    "voices_inline": {"santai": {"audio_base64": "...", "text": "transkrip persis"}},   // opsional
+    "voice_id": "kPqRzXaB",             // opsional: pembicara dari voices/catalog.json (id atau nama)
+    "voices_inline": {"santai": {"audio_base64": "...", "text": "transkrip persis"}},   // opsional, pembicara job saja
     "options": {
       "default_emotion": "default", "normalize_text": true, "lexicon": {"GPU": "ji pi yu"},
       "max_chars_per_chunk": 200, "sentence_pause": 0.3, "clause_pause": 0.15, "paragraph_pause": 0.6,
@@ -419,13 +485,15 @@ Opsi yang tidak dikenal ditolak (mencegah salah ketik diam-diam).
 
 ```jsonc
 {
-  "status": "success", "output_name": "video-01",
+  "status": "success", "output_name": "video-01", "voice_id": "kPqRzXaB", "voice_name": "efrizal1",
   "audio_base64": "SUQzBAAAAAAA...", "audio_format": "mp3", "mime_type": "audio/mpeg",
   "bitrate": "128k", "sample_rate": 48000, "channels": 1, "duration_sec": 183.42, "size_bytes": 2934567,
-  "segments": [{"index": 0, "emotion": "semangat", "voice": "semangat", "text": "...",
-                "start_sec": 0.0, "end_sec": 4.6, "pause_after": 1.2, "chunks": 1, "gen_sec": 1.9}],
+  "segments": [{"index": 0, "emotion": "semangat", "voice": "semangat", "speaker": "efrizal1",
+                "voice_id": "kPqRzXaB", "text": "...", "start_sec": 0.0, "end_sec": 4.6, "pause_after": 1.2,
+                "chunks": 1, "gen_sec": 1.9}],
   "stats": {"segments": 12, "chunks": 31, "characters": 2480, "speech_sec": 170.1, "silence_sec": 13.3,
-            "audio_sec": 183.4, "gen_sec": 75.2, "rtf": 0.44, "voices_used": ["default", "santai"]},
+            "audio_sec": 183.4, "gen_sec": 75.2, "rtf": 0.44, "voices_used": ["default", "santai"],
+            "speakers_used": ["efrizal1"]},
   "loudness": {"mode": "loudnorm_2pass", "input_lufs": -19.2, "target_lufs": -16.0, "true_peak_db": -1.5},
   "warnings": ["Tag tidak dikenal diabaikan: [B-roll: grafik]"],
   "timings": {"parse_sec": 0.01, "tts_sec": 76.0, "postprocess_sec": 2.3, "total_sec": 78.5},
@@ -441,8 +509,8 @@ Opsi yang tidak dikenal ditolak (mencegah salah ketik diam-diam).
 
 Job berstatus `FAILED` dengan `error` berisi pesan berbahasa Indonesia, misalnya
 `"Suara referensi 'default' tidak ditemukan di /runpod-volume/voices. Upload default.wav + default.txt ..."`.
-Jenis: `invalid_input`, `voice_not_found`, `tts_engine_error`, `audio_processing_error`, `cancelled`,
-`internal_error`. Untuk error GPU (VRAM habis, error CUDA fatal), worker otomatis di-restart (`refresh_worker`).
+Jenis: `invalid_input`, `voice_not_found`, `voice_catalog_error`, `tts_engine_error`,
+`audio_processing_error`, `cancelled`, `internal_error`. Untuk error GPU (VRAM habis, error CUDA fatal), worker otomatis di-restart (`refresh_worker`).
 
 ### Contoh PowerShell tanpa client
 
@@ -532,14 +600,15 @@ docker run --rm --gpus all -v "$PWD/.local-volume:/runpod-volume" USERNAME_DOCKE
 |---|---|
 | Job lama `IN_QUEUE` | GPU 16 GB di DC volume sedang habis → tambahkan 24 GB sebagai prioritas ke-2; atau Max workers turun ke 0 karena endpoint lama tidak dipakai → set lagi ke 1 |
 | Request pertama sangat lama / init timeout | Worker sedang mengunduh model ke volume (sekali saja). Set `RUNPOD_INIT_TIMEOUT=900`, jalankan `--action warmup` |
-| `Suara referensi 'default' tidak ditemukan` | Upload `default.wav` + `default.txt` ke `/runpod-volume/voices/` (S3 key `voices/default.wav`). Cek dengan `--action list_voices` |
+| `Suara referensi 'default' tidak ditemukan` | Upload `default.wav` + `default.txt` ke folder yang disebut di pesan error: `voices/<folder pembicara>/` bila memakai `catalog.json` (S3 key mis. `voices/efrizal1/default.wav`), atau `voices/` tanpa katalog. Cek dengan `--action list_voices` atau `python voice_catalog.py check` |
+| `Pembicara '...' tidak ada di katalog suara` | voice_id/nama salah, atau id sudah diganti `regen-id`. Lihat `--action list_voices`; di Claude panggil `refresh_voices` |
 | `Suara 'serius' tidak ditemukan, memakai 'default'` | File `serius.wav` belum ada; tambahkan bila perlu |
 | `Model gagal dimuat ...` | Lihat log worker di konsol (unduhan HF gagal, volume penuh, dsb.). Worker otomatis di-restart |
 | Error CUDA / driver | Pastikan filter **CUDA 12.8+** di endpoint |
 | `Error torch.compile ...` | Set env `VOXCPM_OPTIMIZE=0` di endpoint |
 | `Naskah terlalu panjang untuk satu payload` | Pecah naskah, atau `--mode runsync` (batas 20 MB). Bitrate otomatis turun sampai 48 kbps sebelum menyerah |
 | Pelafalan istilah Inggris/akronim aneh | Tambahkan ke `lexicon.json` di volume atau `--lexicon` |
-| Suara kurang mirip | Rekaman referensi lebih bersih (tanpa noise/gema), 8–12 s, transkrip persis; `clone_mode` = `ref_continuation` |
+| Suara kurang mirip | Rekaman referensi lebih bersih (tanpa noise/gema), transkrip persis; `clone_mode` = `ref_continuation`. Bila masih kurang mirip, rekam ulang gaya yang bermasalah lebih panjang (10–15 s) dan samakan `.txt`-nya; tiap gaya memakai rekamannya sendiri |
 | Tempo terlalu cepat/lambat | Model meniru tempo rekaman referensi; rekam ulang gaya tersebut dengan tempo yang diinginkan |
 | Dengung/artefak di kalimat panjang | Kecilkan `max_chars_per_chunk` (mis. 150) atau `cfg_value` 1,6–1,8 |
 | HTTP 401 / 404 | API key salah/tidak punya akses endpoint; Endpoint ID salah atau hasil job sudah kedaluwarsa (30 menit untuk `/run`, 1 menit untuk `/runsync`) |
