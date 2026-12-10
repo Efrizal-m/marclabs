@@ -81,8 +81,10 @@ Inggris, sehingga transkripnya bisa dibaca persis seperti tertulis.
 VoxCPM2 meniru nada rekaman, jadi suara yang direkam dengan kalimat sejenis konten tujuannya terdengar paling
 pas. Selain set keuangan di atas, ada dua set dengan aturan yang sama (dua kalimat, 28–36 suku kata, ±7–8
 detik) di [topik/](topik/). Rekam satu set per pembicara dan daftarkan sebagai pembicara tersendiri di
-`catalog.json`, mis. `python ../voice_catalog.py add catalog.json --name efrizal-codivox --label "Efrizal
-(Codivox)"`, supaya naskah topik itu bisa memakai voice_id-nya sendiri.
+`catalog.json`, mis. `python ../voice_catalog.py add catalog.json --name efrizal-codivox --label
+Efrizal-Codivox`, supaya naskah topik itu bisa memakai voice_id-nya sendiri. Tulis label tanpa spasi dan tanda
+kurung: tag pembicara hanya menerima huruf, angka, `-` dan `_`, jadi tag hasil salin label seperti
+`[suara: Efrizal (Codivox)]` diabaikan (hanya peringatan) dan bagian itu dibacakan pembicara job.
 
 **`topik/codivox/`**: konten produk codivox.id (jasa pembuatan website, aplikasi, dan toko online). Isinya
 mengikuti copy situs, tanpa klaim harga atau angka. "Codivox" sengaja ditulis tanpa ".id" karena normalizer

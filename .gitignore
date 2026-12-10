@@ -15,6 +15,7 @@ venv/
 *.mp3
 *.flac
 *.m4a
+*.aac
 hasil/
 output/
 .local-volume/
